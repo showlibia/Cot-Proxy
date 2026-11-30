@@ -1,1 +1,1 @@
-"""Stage 1 supervised fine-tuning."""
+"""Stage 1 CoT-Proxy supervision and replay."""
