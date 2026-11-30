@@ -2,6 +2,8 @@
 
 from collections.abc import Callable, Iterable
 from dataclasses import dataclass
+import json
+import os
 from pathlib import Path
 from tempfile import NamedTemporaryFile
 
@@ -16,6 +18,13 @@ class AppWorldTaskPrompt:
 
 
 def _load_task(task_id: str) -> AppWorldTaskPrompt:
+    root = os.getenv("APPWORLD_ROOT")
+    if root:
+        specs_path = Path(root) / "data" / "tasks" / task_id / "specs.json"
+        if specs_path.is_file():
+            specs = json.loads(specs_path.read_text(encoding="utf-8"))
+            scenario_id = task_id.rsplit("_", 1)[0]
+            return AppWorldTaskPrompt(str(specs["instruction"]), scenario_id)
     from appworld.task import Task
 
     task = Task.load(task_id=task_id, load_ground_truth=False)
