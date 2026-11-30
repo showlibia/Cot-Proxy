@@ -2,8 +2,8 @@ model: Qwen/Qwen3-4B-Thinking-2507
 format_mode: cot_proxy
 epochs: 8
 max_length: 65536
-lora_rank: 32
-lora_alpha: 64
+lora_rank: 16
+lora_alpha: 32
 lora_target_modules: all-linear
 lora_dropout: 0.0
 replay_ratio: 0.15
@@ -11,7 +11,7 @@ teacher_per_step: 17
 replay_per_step: 3
 kl_chunk_size: 512
 kl_loss_weight: 1.0
-learning_rate: 0.0001
+learning_rate: 0.00003
 max_grad_norm: 1.0
 seed: 42
 # Dataset preparation reads raw records and writes tokenized training samples.

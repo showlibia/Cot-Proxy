@@ -57,8 +57,8 @@ class CoTProxySFTConfig(BaseModel):
     format_mode: Literal["cot_proxy", "action_only", "summary_as_cot"] = "cot_proxy"
     epochs: int = Field(default=8, gt=0)
     max_length: int = Field(default=65536, gt=1)
-    lora_rank: int = Field(default=32, gt=0)
-    lora_alpha: int = Field(default=64, gt=0)
+    lora_rank: int = Field(default=16, gt=0)
+    lora_alpha: int = Field(default=32, gt=0)
     lora_target_modules: str | list[str] = "all-linear"
     lora_dropout: float = Field(default=0.0, ge=0.0, lt=1.0)
     replay_ratio: float = Field(default=0.15, ge=0.0, le=1.0)
@@ -66,7 +66,7 @@ class CoTProxySFTConfig(BaseModel):
     replay_per_step: int = Field(default=3, ge=0)
     kl_chunk_size: int = Field(default=512, gt=0)
     kl_loss_weight: float = Field(default=1.0, ge=0.0)
-    learning_rate: float = Field(default=0.0001, gt=0.0)
+    learning_rate: float = Field(default=0.00003, gt=0.0)
     max_grad_norm: float = Field(default=1.0, gt=0.0)
     seed: int = 42
     teacher_jsonl_path: Path = Path("data/teacher/appworld_train.jsonl")
