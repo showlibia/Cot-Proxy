@@ -1,0 +1,203 @@
+"""Evaluate a served checkpoint in AppWorld and optionally measure OOD drift."""
+
+import argparse
+import asyncio
+import json
+import os
+from dataclasses import replace
+from itertools import islice
+from pathlib import Path
+
+import httpx
+from dotenv import load_dotenv
+
+from cot_proxy.data import SimpleWhitespaceTokenizer
+from cot_proxy.eval import (
+    OpenAICompletionGenerator,
+    compute_holdout_kl_drift,
+    evaluate_appworld,
+)
+from cot_proxy.eval.appworld_eval import write_appworld_report
+from cot_proxy.eval.single_turn_hooks import (
+    SingleTurnConfig,
+    build_evalscope_command,
+    build_lm_eval_command,
+)
+from cot_proxy.rl.appworld_agent_loop import TokenGeneration
+from cot_proxy.schemas import ReplayRecord, read_jsonl
+
+
+class MockTokenizer(SimpleWhitespaceTokenizer):
+    """Use the CPU formatter tokenizer with the rollout loop's text interface."""
+
+    def apply_chat_template(self, messages, **kwargs):
+        return (
+            "".join(
+                f"<|im_start|>{message['role']}\n{message['content']}<|im_end|>\n"
+                for message in messages
+            )
+            + "<|im_start|>assistant\n<think>\n"
+        )
+
+    def decode(self, input_ids, *, skip_special_tokens=False):
+        return super().decode(input_ids)
+
+
+async def _evaluate(args):
+    options = {
+        "checkpoint": args.checkpoint,
+        "split": args.split,
+        "limit": args.limit_tasks,
+        "experiment_root": args.output_dir / "sandboxes",
+    }
+    if args.use_mock:
+        tokenizer = MockTokenizer()
+
+        async def generate(**kwargs):
+            continuation = (
+                "The mock task can be completed now.\n</think>\n"
+                "```python\napis.supervisor.complete_task()\n```<|im_end|>"
+            )
+            return TokenGeneration(tokenizer.encode(continuation))
+
+        return await evaluate_appworld(tokenizer, generate, use_mock=True, **options)
+
+    from transformers import AutoTokenizer
+
+    tokenizer = AutoTokenizer.from_pretrained(args.checkpoint)
+    async with httpx.AsyncClient(timeout=120.0) as client:
+        generator = OpenAICompletionGenerator(
+            client,
+            tokenizer,
+            model=args.model or args.checkpoint,
+            base_url=args.base_url or "http://localhost:8000/v1",
+            api_key=args.api_key
+            or os.getenv("VLLM_API_KEY")
+            or os.getenv("OPENAI_API_KEY"),
+            return_token_ids=args.return_token_ids,
+        )
+        return await evaluate_appworld(tokenizer, generator, **options)
+
+
+def _holdout_drift(args):
+    import torch
+    from transformers import AutoModelForCausalLM, AutoTokenizer
+
+    records = [
+        ReplayRecord.model_validate(row)
+        for row in islice(read_jsonl(args.holdout_replay_jsonl), 100)
+    ]
+    if not records:
+        raise ValueError("The holdout replay JSONL has no records.")
+    use_cuda = torch.cuda.is_available()
+    dtype = torch.float32
+    if use_cuda:
+        dtype = torch.bfloat16 if torch.cuda.is_bf16_supported() else torch.float16
+    load_options = {"torch_dtype": dtype}
+    if use_cuda:
+        load_options["device_map"] = "auto"
+
+    tokenizer = AutoTokenizer.from_pretrained(args.init_model)
+    initial = AutoModelForCausalLM.from_pretrained(args.init_model, **load_options)
+    tuned = (
+        initial
+        if args.checkpoint == args.init_model
+        else AutoModelForCausalLM.from_pretrained(args.checkpoint, **load_options)
+    )
+    drift = compute_holdout_kl_drift(
+        initial, tuned, tokenizer, records, chunk_size=args.kl_chunk_size
+    )
+    return drift, len(records)
+
+
+def _single_turn_commands(args):
+    api_base = None
+    if args.base_url:
+        api_base = (
+            args.base_url.rstrip("/").removesuffix("/completions").removesuffix("/chat")
+        )
+        if not api_base.endswith("/v1"):
+            api_base += "/v1"
+    config = SingleTurnConfig(
+        model=(args.model or args.checkpoint) if api_base else args.checkpoint,
+        output_path=args.output_dir / "evalscope",
+        api_url=f"{api_base}/chat/completions" if api_base else None,
+    )
+    return {
+        "evalscope": build_evalscope_command(config),
+        "lm_eval": build_lm_eval_command(
+            replace(config, output_path=args.output_dir / "lm_eval", api_url=api_base)
+        ),
+    }
+
+
+def main() -> None:
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument(
+        "--checkpoint",
+        required=True,
+        help="Hugging Face model ID or checkpoint directory used to load the tokenizer.",
+    )
+    parser.add_argument("--split", default="test_normal")
+    parser.add_argument(
+        "--base-url",
+        help="vLLM completion endpoint (default: http://localhost:8000/v1).",
+    )
+    parser.add_argument("--api-key", help="Defaults to VLLM_API_KEY or OPENAI_API_KEY.")
+    parser.add_argument(
+        "--model", help="Served model name if it differs from --checkpoint."
+    )
+    parser.add_argument("--limit-tasks", type=int)
+    parser.add_argument(
+        "--output-dir", type=Path, default=Path("outputs/appworld/eval")
+    )
+    parser.add_argument(
+        "--return-token-ids",
+        action="store_true",
+        help="Require exact continuation token IDs from vLLM.",
+    )
+    parser.add_argument(
+        "--use-mock",
+        action="store_true",
+        help="Run mock AppWorld with an offline generator. Explicit KL options still load HF models.",
+    )
+    parser.add_argument("--init-model", help="Initial HF checkpoint for OOD KL drift.")
+    parser.add_argument(
+        "--holdout-replay-jsonl",
+        type=Path,
+        help="Measure KL over up to 100 held-out replay records.",
+    )
+    parser.add_argument("--kl-chunk-size", type=int, default=512)
+    parser.add_argument(
+        "--emit-single-turn-cmds",
+        action="store_true",
+        help="Write and print EvalScope and lm-eval command argument lists.",
+    )
+    args = parser.parse_args()
+    if bool(args.init_model) != bool(args.holdout_replay_jsonl):
+        parser.error(
+            "--init-model and --holdout-replay-jsonl must be supplied together."
+        )
+    if args.kl_chunk_size < 1:
+        parser.error("--kl-chunk-size must be positive.")
+    load_dotenv()
+
+    summary = asyncio.run(_evaluate(args))
+    write_appworld_report(summary, args.output_dir)
+    if args.init_model:
+        drift, count = _holdout_drift(args)
+        summary.ood_kl_drift_nats_x1e3 = drift
+        summary.metadata["ood_kl_num_samples"] = count
+        write_appworld_report(summary, args.output_dir)
+    result = summary.model_dump(mode="json", exclude={"per_task"})
+    if args.emit_single_turn_cmds:
+        commands = _single_turn_commands(args)
+        (args.output_dir / "single_turn_commands.json").write_text(
+            json.dumps(commands, indent=2) + "\n", encoding="utf-8"
+        )
+        result["single_turn_commands"] = commands
+    print(json.dumps(result, indent=2))
+
+
+if __name__ == "__main__":
+    main()

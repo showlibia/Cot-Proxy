@@ -1,0 +1,193 @@
+# CoT-Proxy for AppWorld
+
+CoT-Proxy transfers a closed teacher’s visible reasoning summaries and actions to a thinking model for long-horizon tasks. This implementation pairs cross-format distillation with online reinforcement learning in AppWorld. The first stage teaches the policy how to act while replay anchors its existing single-turn behavior. The second stage improves task completion using feedback from the live environment.
+
+**Paper** · [CoT-Proxy: Cross-Format Transfer for Distilling Long-Horizon Policies, arXiv:2611.33148](https://arxiv.org/abs/2611.33148)
+
+```mermaid
+flowchart LR
+    A[AppWorld train tasks] --> B[Responses API teacher]
+    B --> C[Scored summaries and Python actions]
+    D[Initial Qwen3-4B policy] --> E[Fixed OOD replay]
+    E --> F[Stage 1: LoRA SFT]
+    C --> F
+    F --> G[Merged Hugging Face checkpoint]
+    G --> H[Stage 2: AppWorld AgentLoop RL]
+    A --> H
+    H --> I[RL checkpoint]
+    D --> J[Matched evaluation]
+    G --> J
+    I --> J
+    E --> K[OOD holdout] --> J
+```
+
+## Repository layout
+
+| Path | Responsibility |
+| --- | --- |
+| `src/cot_proxy/env/`, `teacher/` | AppWorld adapters, action parsing, teacher relay, and collection |
+| `src/cot_proxy/data/` | Replay generation, token formatting and audits, RL task Parquet |
+| `src/cot_proxy/sft/`, `rl/` | Mixed replay LoRA SFT, merge, multi-turn AgentLoop, terminal reward |
+| `src/cot_proxy/eval/` | AppWorld metrics, OOD forward KL, single-turn benchmark hooks |
+| `configs/`, `scripts/` | Experiment settings and launchers |
+| `tests/`, `docs/` | CPU tests and the [execution plan](docs/EXECUTION_PLAN.md) |
+
+## Installation
+
+Use Python 3.11 or later and run the examples from the repository root.
+
+**CPU development and tests**
+
+```bash
+python -m pip install -e '.[dev]' torch transformers
+python -m pytest -v
+```
+
+**Linux CUDA cluster**
+
+Use a CUDA-compatible PyTorch and vLLM environment for veRL 0.7.0. Install the AppWorld SDK and its benchmark data, and keep the veRL source checkout available for the DAPO recipe. [veRL v0.7.0](https://github.com/verl-project/verl/tree/v0.7.0) · [AppWorld installation](https://github.com/StonyBrookNLP/appworld#installation)
+
+```bash
+git clone --branch v0.7.0 --depth 1 https://github.com/verl-project/verl.git ../verl
+export VERL_ROOT="$(cd ../verl && pwd)"
+python -m pip install 'verl[vllm]==0.7.0'
+python -m pip install -e '.[appworld,teacher]' transformers peft accelerate datasets
+```
+
+Install `evalscope` and `lm_eval` in the environment where you run the optional single-turn benchmarks.
+
+## Runbook
+
+### 0. Configure AppWorld and measure the baseline
+
+Copy `.env.example` to `.env`. Set `APPWORLD_ROOT` to the workspace with installed AppWorld data and fill in the `TEACHER_*` relay settings. Export the environment before launching cluster workers.
+
+```bash
+cp .env.example .env
+# Set APPWORLD_ROOT, TEACHER_BASE_URL, TEACHER_API_KEY, and TEACHER_MODEL in .env.
+set -a
+source .env
+set +a
+appworld install
+appworld download data
+BASE=Qwen/Qwen3-4B-Thinking-2507
+vllm serve "$BASE" --served-model-name cot-proxy-eval --max-model-len 65536
+```
+
+From another shell, evaluate the base model on `dev` for model selection and on `test_normal` for the final comparison. Use the same vLLM context and evaluation settings for each checkpoint.
+
+```bash
+BASE=Qwen/Qwen3-4B-Thinking-2507
+for split in dev test_normal; do
+  python scripts/07_eval_checkpoint.py --checkpoint "$BASE" --model cot-proxy-eval \
+    --split "$split" --return-token-ids --output-dir "outputs/eval/base/$split"
+done
+```
+
+### 1. Collect teacher trajectories
+
+First exercise collection offline. This also produces raw input for the offline formatting check in Step 2.
+
+```bash
+SMOKE=$(mktemp -d)
+python scripts/01_collect_teacher.py --use-mock --limit-tasks 2 \
+  --rollouts-per-task 1 --output "$SMOKE/teacher.jsonl"
+```
+
+Start or resume the live collection once the relay and SDK are ready.
+
+```bash
+python scripts/01_collect_teacher.py --config configs/collect_appworld.yaml
+```
+
+The live config requests three rollouts per train task, with up to 50 turns. The attempt journal lets the same command resume. The export keeps TGC successes by default. Inspect the JSON counts for failed attempts, filtered trajectories, stripped chatter, and missing-summary turns. Use a separate `--output` for pilot collections or different teacher settings. Real local AppWorld runs one world at a time per process.
+
+### 2. Build replay, format both SFT variants, and audit
+
+```bash
+python scripts/02_build_ood_replay.py --use-mock --train-samples 4 --holdout-samples 2 \
+  --train-output "$SMOKE/replay.jsonl" --holdout-output "$SMOKE/holdout.jsonl"
+python scripts/03_prepare_datasets.py --use-mock-tokenizer --use-mock-env \
+  --raw-teacher-jsonl "$SMOKE/teacher.jsonl" --raw-replay-jsonl "$SMOKE/replay.jsonl" \
+  --output-teacher-jsonl "$SMOKE/formatted_teacher.jsonl" \
+  --output-replay-jsonl "$SMOKE/formatted_replay.jsonl" \
+  --rl-output-parquet "$SMOKE/train.parquet" --audit-report "$SMOKE/audit.json"
+python scripts/07_eval_checkpoint.py --checkpoint mock-student --use-mock \
+  --limit-tasks 2 --output-dir "$SMOKE/eval"
+```
+
+For a live run, replay uses the initial student on OpenR1-Math and OpenAssistant prompts. It writes 1,000 train samples and reserves 100 disjoint holdout samples.
+
+```bash
+python scripts/02_build_ood_replay.py --config configs/ood_replay.yaml
+python scripts/03_prepare_datasets.py --sft-config configs/sft_cot_proxy.yaml
+python scripts/03_prepare_datasets.py --sft-config configs/sft_action_only.yaml --rl-split dev
+```
+
+Raw JSONL lives under `data/teacher/` and `data/replay/`. Each SFT YAML points its trainer at `teacher.jsonl` and `replay.jsonl` under `data/formatted/<format_mode>/`. The commands also write `data/rl/appworld_train.parquet` and `data/rl/appworld_dev.parquet`. Before training, inspect each mode's `audit.json` for nonempty teacher and replay exports, `empty_think_mask_rate` of `1.0`, and the counts of supervised tokens, missing summaries, chatter, truncated turns, and dropped rows.
+
+### 3. Train and merge the Stage 1 adapters
+
+Each optimizer step mixes 17 teacher trajectories and three replay responses. The policy receives token-normalized cross-entropy on teacher targets and chunked forward KL on replay responses. The default schedule uses eight epochs, LoRA rank 32 and alpha 64, and a 65,536-token cap.
+
+```bash
+BASE=Qwen/Qwen3-4B-Thinking-2507
+for mode in cot_proxy action_only; do
+  NPROC_PER_NODE=8 CONFIG_PATH="configs/sft_$mode.yaml" bash scripts/04_train_sft_verl.sh
+  python scripts/05_merge_lora.py --base-model "$BASE" \
+    --adapter-path "checkpoints/sft/$mode/adapter" \
+    --output-dir "checkpoints/sft/$mode/merged"
+done
+```
+
+`NPROC_PER_NODE` selects the number of 80 GB GPUs available on the node. Serve each merged checkpoint and evaluate on `dev` as in Step 0. Advance the CoT-Proxy checkpoint when it loads as a standalone model, matches or improves base and action-only TGC and SGC on `dev`, and meets the drift, summary leakage, and capability tolerances set for the experiment. Keep `test_normal` out of checkpoint selection.
+
+### 4. Train Stage 2 with multi-turn DAPO
+
+Stop the standalone evaluation server before training on the same GPUs. Stage 2 starts from `checkpoints/sft/cot_proxy/merged`, enables thinking, and samples eight rollouts per prompt. DAPO uses GRPO advantages, `0.2`/`0.28` asymmetric clipping, token-mean loss, KL coefficient `0.001`, and dynamic sampling that filters groups with identical terminal TGC.
+
+```bash
+# Short live smoke run. Use a separate checkpoint directory.
+ALGORITHM=dapo NPROC_PER_NODE=8 bash scripts/06_train_rl_verl_dapo.sh \
+  trainer.total_training_steps=2 trainer.save_freq=1 \
+  trainer.default_local_dir=checkpoints/rl/smoke-dapo
+ALGORITHM=dapo NPROC_PER_NODE=8 bash scripts/06_train_rl_verl_dapo.sh
+```
+
+`ALGORITHM=grpo` and `ALGORITHM=rloo` select veRL's `main_ppo` with the corresponding advantage estimator. DAPO uses the v0.7.0 source recipe for group filtering. The launcher prepares a temporary copy that preserves the AgentLoop observation mask. [veRL DAPO recipe](https://github.com/verl-project/verl/tree/v0.7.0/recipe/dapo)
+
+Before scaling, confirm the live smoke run yields both TGC outcomes, preserves observation masks, applies an optimizer update with finite loss and KL, and saves a resumable checkpoint. Select the final checkpoint on `dev` using TGC, SGC, and the same capability checks as Stage 1.
+
+Export the selected FSDP actor checkpoint before serving it for Step 5.
+
+```bash
+STEP=10  # Replace with the global step selected on dev.
+python -m verl.model_merger merge --backend fsdp \
+  --local_dir "checkpoints/rl/dapo/global_step_$STEP/actor" \
+  --target_dir checkpoints/rl/dapo/merged
+```
+
+### 5. Evaluate AppWorld, replay drift, and single-turn capability
+
+Serve each checkpoint with `vllm serve <checkpoint> --served-model-name cot-proxy-eval --max-model-len 65536`. Use the same held-out tasks, decoding settings, and replay file for the initial, Stage 1, and Stage 2 models.
+
+```bash
+BASE=Qwen/Qwen3-4B-Thinking-2507
+CKPT=checkpoints/rl/dapo/merged
+python scripts/07_eval_checkpoint.py --checkpoint "$CKPT" --model cot-proxy-eval \
+  --split test_normal --base-url http://localhost:8000/v1 --return-token-ids \
+  --init-model "$BASE" --holdout-replay-jsonl data/replay/holdout.jsonl \
+  --kl-chunk-size 512 --emit-single-turn-cmds --output-dir outputs/eval/dapo/test_normal
+```
+
+- `summary.json` and `per_task.jsonl` report task goal completion (TGC), scenario goal completion (SGC), turns, thinking length, and summary leakage. A scenario succeeds when all its tasks in the evaluated split succeed. Use a full split to report SGC.
+- `ood_kl_drift_nats_x1e3` reports initial-to-tuned forward KL over held-out response tokens in millinats per token. KL loads the two Hugging Face checkpoints locally, so leave accelerator memory available alongside the serving process.
+- `single_turn_commands.json` provides argument arrays for EvalScope and lm-eval on AIME 2025, IFEval, and MMLU-Pro. Run the exported commands with matched settings. Set `--base-url` to emit endpoint-backed commands or omit it for local model commands.
+
+## Engineering guardrails
+
+- Execute only the extracted Python action in AppWorld. Strip visible chatter and keep the teacher’s API reasoning summary in its own field.
+- Mask every token of the empty `<think>\n\n</think>\n` prefill with `-100`. Keep complete turns, and use the CoT-Proxy retained-turn count for the action-only control.
+- Compute reference logits without gradients inside `disable_adapter()`. Compute full-vocabulary forward KL in token chunks to limit peak memory.
+- `AppWorldAgentLoop` feeds sampled tokens back unchanged. It decodes a separate view for action parsing, appends encoded observations as context, and masks those observations from the policy loss.
+- Every rollout opens its own AppWorld sandbox and closes it after scoring. Local SDK worlds are serialized per process to protect shared simulator state.

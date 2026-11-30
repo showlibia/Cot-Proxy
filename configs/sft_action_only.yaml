@@ -14,8 +14,11 @@ kl_loss_weight: 1.0
 learning_rate: 0.0001
 max_grad_norm: 1.0
 seed: 42
-teacher_jsonl_path: data/teacher/appworld_train.jsonl
-replay_jsonl_path: data/replay/train.jsonl
+# Dataset preparation reads raw records and writes tokenized training samples.
+raw_teacher_jsonl_path: data/teacher/appworld_train.jsonl
+raw_replay_jsonl_path: data/replay/train.jsonl
+teacher_jsonl_path: data/formatted/action_only/teacher.jsonl
+replay_jsonl_path: data/formatted/action_only/replay.jsonl
 checkpoint_root: checkpoints/sft
 
 micro_batch_size_per_gpu: 1
