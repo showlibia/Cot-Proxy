@@ -1,0 +1,30 @@
+split: train
+task_limit: 90
+rollouts_per_task: 3
+max_turns: 50
+# Run each live AppWorld in its own worker process.
+concurrency: 4
+filter_tgc_only: true
+carry_encrypted_reasoning: true
+seed: 42
+experiment_root: outputs/appworld/collection
+resume_jsonl_path: data/teacher/appworld_train_attempts.jsonl
+output_jsonl_path: data/teacher/appworld_train.jsonl
+
+teacher:
+  base_url_env: TEACHER_BASE_URL
+  api_key_env: TEACHER_API_KEY
+  model_env: TEACHER_MODEL
+  reasoning_effort_env: TEACHER_REASONING_EFFORT
+  reasoning_summary_env: TEACHER_REASONING_SUMMARY
+  carry_encrypted_reasoning_env: TEACHER_CARRY_ENCRYPTED_REASONING
+  store: false
+  timeout_seconds: 120
+  max_output_tokens: 8192
+
+retry:
+  max_attempts: 5
+  initial_backoff_seconds: 1.0
+  max_backoff_seconds: 30.0
+  backoff_multiplier: 2.0
+  jitter: true

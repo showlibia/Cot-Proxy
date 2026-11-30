@@ -1,0 +1,26 @@
+model: Qwen/Qwen3-4B-Thinking-2507
+sources:
+  - name: OpenR1-Math
+    dataset: open-r1/OpenR1-Math-220k
+    split: train
+    prompt_field: problem
+    weight: 0.5
+  - name: OpenAssistant
+    dataset: OpenAssistant/oasst1
+    split: train
+    prompt_field: text
+    filters:
+      role: prompter
+      lang: en
+      parent_id: null
+    weight: 0.5
+train_samples: 1000
+holdout_drift_samples: 100
+seed: 42
+train_jsonl_path: data/replay/train.jsonl
+holdout_jsonl_path: data/replay/holdout.jsonl
+
+sampling:
+  temperature: 0.6
+  top_p: 0.95
+  max_tokens: 4096

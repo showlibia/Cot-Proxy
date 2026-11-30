@@ -1,0 +1,213 @@
+"""A common interface for real and scripted AppWorld rollouts."""
+
+import ast
+from abc import ABC, abstractmethod
+from collections.abc import Mapping, Sequence
+from dataclasses import dataclass, field
+from pathlib import Path
+from tempfile import mkdtemp
+from threading import Lock
+from types import TracebackType
+from typing import Any, Self
+
+
+@dataclass(frozen=True)
+class AppWorldEvalResult:
+    tgc: float
+    sgc: float
+    completed: bool
+    details: dict[str, Any] = field(default_factory=dict)
+
+
+class BaseAppWorldEnv(ABC):
+    task_id: str
+    experiment_name: str
+    task_instruction: str
+    closed: bool
+
+    @abstractmethod
+    def step(self, code: str) -> tuple[str, bool]:
+        """Execute an action and return its observation and completion flag."""
+
+    @abstractmethod
+    def task_completed(self) -> bool:
+        """Return whether the agent marked the task complete."""
+
+    @abstractmethod
+    def evaluate(self) -> AppWorldEvalResult:
+        """Score the current task state."""
+
+    @abstractmethod
+    def close(self) -> None:
+        """Release the environment's resources."""
+
+    def _require_open(self) -> None:
+        if self.closed:
+            raise RuntimeError(f"AppWorld environment for {self.task_id!r} is closed")
+
+    def __enter__(self) -> Self:
+        self._require_open()
+        return self
+
+    def __exit__(
+        self,
+        exc_type: type[BaseException] | None,
+        exc_value: BaseException | None,
+        traceback: TracebackType | None,
+    ) -> None:
+        self.close()
+
+
+class RealAppWorldEnv(BaseAppWorldEnv):
+    """Wrap the optional AppWorld SDK. Run one live world per worker process."""
+
+    # AppWorld initializes a world by closing shared databases and time freezers.
+    _world_lock = Lock()
+
+    def __init__(
+        self,
+        task_id: str,
+        experiment_name: str,
+        *,
+        experiment_root: str | Path = "outputs/appworld",
+        max_interactions: int = 50,
+        **world_options: Any,
+    ) -> None:
+        from appworld import AppWorld
+
+        for label, value in (
+            ("task_id", task_id),
+            ("experiment_name", experiment_name),
+        ):
+            if value in {"", ".", ".."} or Path(value).name != value:
+                raise ValueError(f"{label} must be a single path component")
+
+        if not self._world_lock.acquire(blocking=False):
+            raise RuntimeError("AppWorld supports one live world per process")
+        try:
+            root = Path(experiment_root).expanduser().resolve()
+            root.mkdir(parents=True, exist_ok=True)
+            self.experiment_dir = Path(mkdtemp(prefix=f"{experiment_name}-", dir=root))
+            self.experiment_name = self.experiment_dir.name
+            self.task_id = task_id
+            # The SDK joins experiment_name onto its output root. An absolute path
+            # places its task logs and evaluation state in this rollout directory.
+            self._world = AppWorld(
+                task_id=task_id,
+                experiment_name=str(self.experiment_dir),
+                max_interactions=max_interactions,
+                **world_options,
+            )
+        except BaseException:
+            self._world_lock.release()
+            raise
+        self.closed = False
+
+    @property
+    def task_instruction(self) -> str:
+        return self._world.task.instruction
+
+    def step(self, code: str) -> tuple[str, bool]:
+        self._require_open()
+        observation = self._world.execute(code)
+        return observation, self.task_completed()
+
+    def task_completed(self) -> bool:
+        self._require_open()
+        return self._world.task_completed()
+
+    def evaluate(self) -> AppWorldEvalResult:
+        completed = self.task_completed()
+        tracker = self._world.evaluate(suppress_errors=True)
+        tgc = float(tracker.success)
+        details = {**tracker.to_dict(), "scenario_id": self._world.task.generator_id}
+        # The official SGC metric takes the minimum TGC in each scenario.
+        return AppWorldEvalResult(
+            tgc=tgc, sgc=tgc, completed=completed, details=details
+        )
+
+    def close(self) -> None:
+        if self.closed:
+            return
+        self.closed = True
+        try:
+            self._world.close()
+        finally:
+            self._world_lock.release()
+
+
+def _calls_complete_task(code: str) -> bool:
+    try:
+        tree = ast.parse(code)
+    except SyntaxError:
+        return False
+    for node in ast.walk(tree):
+        if isinstance(node, ast.Call):
+            match node.func:
+                case ast.Name(id="complete_task") | ast.Attribute(attr="complete_task"):
+                    return True
+    return False
+
+
+class MockAppWorldEnv(BaseAppWorldEnv):
+    """Replay scripted observations and recognize completion calls in Python actions."""
+
+    def __init__(
+        self,
+        task_id: str,
+        experiment_name: str,
+        *,
+        script: Sequence[str] = (),
+        outcomes: Mapping[str, tuple[float, float]] | None = None,
+        task_instruction: str = "Complete the mock AppWorld task.",
+    ) -> None:
+        self.task_id = task_id
+        self.experiment_name = experiment_name
+        self.task_instruction = task_instruction
+        self.closed = False
+        self.call_history: list[str] = []
+        self._observations = iter(tuple(script))
+        self._outcomes = dict(outcomes or {})
+        self._completed = False
+
+    def step(self, code: str) -> tuple[str, bool]:
+        self._require_open()
+        self.call_history.append(code)
+        self._completed = self._completed or _calls_complete_task(code)
+        observation = next(self._observations, "Execution successful.")
+        return observation, self._completed
+
+    def task_completed(self) -> bool:
+        self._require_open()
+        return self._completed
+
+    def evaluate(self) -> AppWorldEvalResult:
+        completed = self.task_completed()
+        default_score = float(completed)
+        tgc, sgc = self._outcomes.get(self.task_id, (default_score, default_score))
+        return AppWorldEvalResult(tgc, sgc, completed, {"task_id": self.task_id})
+
+    def close(self) -> None:
+        self.closed = True
+
+
+def create_appworld_env(
+    task_id: str, experiment_name: str, use_mock: bool = False, **kwargs: Any
+) -> BaseAppWorldEnv:
+    env_class = MockAppWorldEnv if use_mock else RealAppWorldEnv
+    return env_class(task_id, experiment_name, **kwargs)
+
+
+def load_task_ids(
+    split: str, use_mock: bool = False, limit: int | None = None
+) -> list[str]:
+    """Load SDK task IDs or three deterministic mock IDs for the given split."""
+    if limit is not None and limit < 0:
+        raise ValueError("limit must be nonnegative")
+    if use_mock:
+        task_ids = [f"mock-{split}-{index:03d}" for index in range(1, 4)]
+    else:
+        from appworld import load_task_ids as sdk_load_task_ids
+
+        task_ids = sdk_load_task_ids(split)
+    return task_ids[:limit]

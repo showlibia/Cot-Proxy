@@ -1,0 +1,26 @@
+model: checkpoints/sft/cot_proxy/merged
+train_split: train
+# Supported recipes are dapo, grpo, and rloo.
+algorithm: dapo
+n_rollouts_per_task: 8
+max_turns: 50
+clip_ratio_low: 0.2
+clip_ratio_high: 0.28
+filter_groups_all_same: true
+loss_agg_mode: token-mean
+kl_loss_coef: 0.001
+enable_thinking: true
+reward: binary_tgc
+learning_rate: 0.000001
+seed: 42
+agent_loop_config_path: configs/agent_loop_appworld.yaml
+agent_loop_name: appworld
+experiment_root: outputs/appworld/rl
+checkpoint_root: checkpoints/rl
+
+rollout:
+  name: vllm
+  mode: async
+  temperature: 0.8
+  top_p: 0.95
+  gpu_memory_utilization: 0.6

@@ -1,0 +1,29 @@
+model: Qwen/Qwen3-4B-Thinking-2507
+format_mode: action_only
+epochs: 8
+max_length: 65536
+lora_rank: 32
+lora_alpha: 64
+lora_target_modules: all-linear
+lora_dropout: 0.0
+replay_ratio: 0.15
+teacher_per_step: 17
+replay_per_step: 3
+kl_chunk_size: 512
+kl_loss_weight: 1.0
+learning_rate: 0.0001
+max_grad_norm: 1.0
+seed: 42
+teacher_jsonl_path: data/teacher/appworld_train.jsonl
+replay_jsonl_path: data/replay/train.jsonl
+checkpoint_root: checkpoints/sft
+
+micro_batch_size_per_gpu: 1
+enable_gradient_checkpointing: true
+use_remove_padding: true
+fsdp:
+  strategy: fsdp2
+  model_dtype: bf16
+  fsdp_size: -1
+  param_offload: false
+  optimizer_offload: false

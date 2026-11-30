@@ -1,0 +1,6 @@
+- name: appworld
+  _target_: cot_proxy.rl.appworld_agent_loop.AppWorldAgentLoop
+  max_turns: 50
+  max_response_tokens_per_turn: 4096
+  max_total_tokens: 32768
+  experiment_prefix: rl_rollout
