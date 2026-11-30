@@ -6,7 +6,7 @@ from concurrent.futures import ThreadPoolExecutor, as_completed
 from contextlib import nullcontext
 from dataclasses import dataclass
 from pathlib import Path
-from threading import Lock
+from threading import Event, Lock
 from uuid import uuid4
 
 from ..env.action_parser import extract_python_action, format_clean_code_block
@@ -30,6 +30,7 @@ class CollectorConfig:
     carry_encrypted_reasoning: bool = True
     include_fewshot: bool = True
     use_mock: bool = False
+    remote_environment_url: str | None = None
     experiment_root: str | Path = "outputs/appworld/collection"
     output_jsonl_path: str | Path = "data/teacher/appworld_train.jsonl"
     resume_jsonl_path: str | Path | None = None
@@ -66,6 +67,7 @@ class AppWorldTeacherCollector:
             else {
                 "experiment_root": self.config.experiment_root,
                 "max_interactions": self.config.max_turns,
+                "remote_environment_url": self.config.remote_environment_url,
             }
         )
         return create_appworld_env(
@@ -164,7 +166,12 @@ class AppWorldTeacherCollector:
     def _selected(self, record: TrajectoryRecord) -> bool:
         return not self.config.filter_tgc_only or record.tgc == 1.0
 
-    def collect(self, task_ids: Iterable[str] | None = None) -> dict[str, int]:
+    def collect(
+        self,
+        task_ids: Iterable[str] | None = None,
+        *,
+        stop_event: Event | None = None,
+    ) -> dict[str, int]:
         """Resume completed attempts and checkpoint each scored rollout as it finishes."""
         output = Path(self.config.output_jsonl_path)
         journal = (
@@ -232,13 +239,21 @@ class AppWorldTeacherCollector:
                     stats["filtered_out"] += 1
 
         if self._local_sdk or self.config.concurrency == 1:
-            checkpoint(self.collect_trajectory(*job) for job in pending)
+            for job in pending:
+                if stop_event is not None and stop_event.is_set():
+                    break
+                checkpoint((self.collect_trajectory(*job),))
         else:
             with ThreadPoolExecutor(max_workers=self.config.concurrency) as executor:
                 futures = [
                     executor.submit(self.collect_trajectory, *job) for job in pending
                 ]
-                checkpoint(future.result() for future in as_completed(futures))
+                for future in as_completed(futures):
+                    checkpoint((future.result(),))
+                    if stop_event is not None and stop_event.is_set():
+                        for remaining in futures:
+                            remaining.cancel()
+                        break
         return stats
 
 

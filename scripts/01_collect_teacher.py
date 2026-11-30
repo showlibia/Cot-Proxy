@@ -63,6 +63,10 @@ def main() -> None:
     )
     parser.add_argument("--no-carry-encrypted-reasoning", action="store_true")
     parser.add_argument(
+        "--remote-env-url",
+        help="Optional `appworld serve environment` HTTP URL (or set APPWORLD_ENV_URL).",
+    )
+    parser.add_argument(
         "--use-mock",
         action="store_true",
         help="Use mock AppWorld and an offline Responses relay.",
@@ -116,7 +120,17 @@ def main() -> None:
     ):
         if value is not None:
             config[key] = value
-    config.update(carry_encrypted_reasoning=carry, use_mock=args.use_mock)
+    remote_env_url = (
+        args.remote_env_url
+        or config.get("remote_environment_url")
+        or os.getenv("APPWORLD_ENV_URL")
+        or None
+    )
+    config.update(
+        carry_encrypted_reasoning=carry,
+        use_mock=args.use_mock,
+        remote_environment_url=None if args.use_mock else remote_env_url,
+    )
     if args.keep_all:
         config["filter_tgc_only"] = False
 

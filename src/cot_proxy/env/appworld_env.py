@@ -1,6 +1,7 @@
 """A common interface for real and scripted AppWorld rollouts."""
 
 import ast
+import os
 from abc import ABC, abstractmethod
 from collections.abc import Mapping, Sequence
 from dataclasses import dataclass, field
@@ -9,6 +10,8 @@ from tempfile import mkdtemp
 from threading import Lock
 from types import TracebackType
 from typing import Any, Self
+
+import httpx
 
 
 @dataclass(frozen=True)
@@ -191,23 +194,131 @@ class MockAppWorldEnv(BaseAppWorldEnv):
         self.closed = True
 
 
+class RemoteAppWorldEnv(BaseAppWorldEnv):
+    """Talk to an `appworld serve environment` HTTP server without importing appworld."""
+
+    def __init__(
+        self,
+        task_id: str,
+        experiment_name: str,
+        *,
+        remote_environment_url: str,
+        max_interactions: int = 50,
+        timeout_seconds: float = 120.0,
+        transport: httpx.BaseTransport | None = None,
+        **world_options: Any,
+    ) -> None:
+        self.task_id = task_id
+        self.experiment_name = experiment_name
+        self.base_url = remote_environment_url.rstrip("/")
+        self._client = httpx.Client(
+            base_url=self.base_url,
+            timeout=timeout_seconds,
+            transport=transport,
+        )
+        payload = {
+            "task_id": task_id,
+            "experiment_name": experiment_name,
+            "max_interactions": max_interactions,
+            **world_options,
+        }
+        try:
+            response = self._client.post("/initialize", json=payload)
+            response.raise_for_status()
+            data = response.json()["output"]
+            self.task_instruction = str(data.get("instruction", ""))
+        except BaseException:
+            self._client.close()
+            raise
+        self.closed = False
+
+    def _post(self, path: str, payload: dict[str, Any]) -> Any:
+        self._require_open()
+        response = self._client.post(path, json=payload)
+        response.raise_for_status()
+        return response.json()["output"]
+
+    def step(self, code: str) -> tuple[str, bool]:
+        observation = str(
+            self._post("/execute", {"task_id": self.task_id, "code": code})
+        )
+        return observation, self.task_completed()
+
+    def task_completed(self) -> bool:
+        return bool(self._post("/task_completed", {"task_id": self.task_id}))
+
+    def evaluate(self) -> AppWorldEvalResult:
+        completed = self.task_completed()
+        raw = self._post(
+            "/evaluate",
+            {"task_id": self.task_id, "suppress_errors": True, "report": False},
+        )
+        details = dict(raw) if isinstance(raw, Mapping) else {"raw": raw}
+        scenario_id = self.task_id.rsplit("_", 1)[0]
+        details.setdefault("scenario_id", scenario_id)
+        tgc = float(bool(details.get("success", details.get("passes_fully", False))))
+        return AppWorldEvalResult(
+            tgc=tgc, sgc=tgc, completed=completed, details=details
+        )
+
+    def close(self) -> None:
+        if self.closed:
+            return
+        self.closed = True
+        try:
+            self._client.post("/close", json={"task_id": self.task_id})
+        except Exception:
+            pass
+        finally:
+            self._client.close()
+
+
 def create_appworld_env(
-    task_id: str, experiment_name: str, use_mock: bool = False, **kwargs: Any
+    task_id: str,
+    experiment_name: str,
+    use_mock: bool = False,
+    *,
+    remote_environment_url: str | None = None,
+    **kwargs: Any,
 ) -> BaseAppWorldEnv:
-    env_class = MockAppWorldEnv if use_mock else RealAppWorldEnv
-    return env_class(task_id, experiment_name, **kwargs)
+    if use_mock:
+        return MockAppWorldEnv(task_id, experiment_name, **kwargs)
+    if remote_environment_url:
+        kwargs.pop("experiment_root", None)
+        return RemoteAppWorldEnv(
+            task_id,
+            experiment_name,
+            remote_environment_url=remote_environment_url,
+            **kwargs,
+        )
+    return RealAppWorldEnv(task_id, experiment_name, **kwargs)
 
 
 def load_task_ids(
-    split: str, use_mock: bool = False, limit: int | None = None
+    split: str,
+    use_mock: bool = False,
+    limit: int | None = None,
+    *,
+    appworld_root: str | Path | None = None,
 ) -> list[str]:
-    """Load SDK task IDs or three deterministic mock IDs for the given split."""
+    """Load task IDs from APPWORLD_ROOT dataset files, SDK, or mock fixtures."""
     if limit is not None and limit < 0:
         raise ValueError("limit must be nonnegative")
     if use_mock:
         task_ids = [f"mock-{split}-{index:03d}" for index in range(1, 4)]
     else:
-        from appworld import load_task_ids as sdk_load_task_ids
+        root = appworld_root or os.getenv("APPWORLD_ROOT")
+        dataset_file = (
+            Path(root) / "data" / "datasets" / f"{split}.txt" if root else None
+        )
+        if dataset_file is not None and dataset_file.is_file():
+            task_ids = [
+                line.strip().split()[0]
+                for line in dataset_file.read_text(encoding="utf-8").splitlines()
+                if line.strip()
+            ]
+        else:
+            from appworld import load_task_ids as sdk_load_task_ids
 
-        task_ids = sdk_load_task_ids(split)
+            task_ids = sdk_load_task_ids(split)
     return task_ids[:limit]

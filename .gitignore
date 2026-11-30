@@ -4,7 +4,9 @@ __pycache__/
 *.egg-info/
 build/
 dist/
+appworld_root/
 .venv/
+.venv-appworld/
 .env
 .env.*
 !.env.example
