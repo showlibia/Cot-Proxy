@@ -6,6 +6,7 @@ Run with uvicorn (no heavy web frontend required — Swagger UI is available at 
 
 import argparse
 import os
+import queue
 import threading
 import time
 from pathlib import Path
@@ -17,7 +18,11 @@ from dotenv import load_dotenv
 from fastapi import FastAPI, HTTPException
 from pydantic import BaseModel, Field
 
-from cot_proxy.env.appworld_env import load_task_ids
+from cot_proxy.env.appworld_env import (
+    BaseAppWorldEnv,
+    RemoteAppWorldEnv,
+    load_task_ids,
+)
 from cot_proxy.schemas import read_jsonl
 from cot_proxy.teacher.collector import AppWorldTeacherCollector, CollectorConfig
 from cot_proxy.teacher.responses_client import ResponsesAPIClient, ResponsesClientConfig
@@ -26,6 +31,52 @@ load_dotenv()
 
 DEFAULT_APPWORLD_ENV_URL = os.getenv("APPWORLD_ENV_URL", "http://127.0.0.1:19000")
 DEFAULT_DATA_DIR = Path(os.getenv("COT_PROXY_DATA_DIR", r"E:\Cot-Proxy-data\teacher"))
+
+
+def _configured_env_urls() -> list[str]:
+    raw = os.getenv("APPWORLD_ENV_URLS", "").strip()
+    if raw:
+        urls = [u.strip() for u in raw.split(",") if u.strip()]
+        if urls:
+            return urls
+    return [os.getenv("APPWORLD_ENV_URL", DEFAULT_APPWORLD_ENV_URL)]
+
+
+class _PooledRemoteAppWorldEnv(RemoteAppWorldEnv):
+    """RemoteAppWorldEnv that returns its leased server URL to a pool on close."""
+
+    def __init__(
+        self,
+        task_id: str,
+        experiment_name: str,
+        *,
+        pool: queue.Queue[str],
+        max_interactions: int = 50,
+    ) -> None:
+        self._pool = pool
+        self._leased_url: str | None = pool.get()
+        try:
+            super().__init__(
+                task_id,
+                experiment_name,
+                remote_environment_url=self._leased_url,
+                max_interactions=max_interactions,
+            )
+        except BaseException:
+            self._release_url()
+            raise
+
+    def _release_url(self) -> None:
+        if self._leased_url is not None:
+            url = self._leased_url
+            self._leased_url = None
+            self._pool.put(url)
+
+    def close(self) -> None:
+        try:
+            super().close()
+        finally:
+            self._release_url()
 
 
 class RelayProbeRequest(BaseModel):
@@ -102,9 +153,10 @@ def _check_appworld_server(url: str) -> tuple[bool, str]:
 
 @app.get("/health")
 def health() -> dict[str, Any]:
-    env_url = os.getenv("APPWORLD_ENV_URL", DEFAULT_APPWORLD_ENV_URL)
+    env_urls = _configured_env_urls()
     appworld_root = os.getenv("APPWORLD_ROOT", "")
-    sandbox_ok, sandbox_detail = _check_appworld_server(env_url)
+    checks = {url: _check_appworld_server(url) for url in env_urls}
+    healthy_urls = [url for url, (ok, _) in checks.items() if ok]
     train_tasks = 0
     task_error: str | None = None
     try:
@@ -112,10 +164,11 @@ def health() -> dict[str, Any]:
     except Exception as exc:
         task_error = f"{type(exc).__name__}: {exc}"
     return {
-        "service": "ready" if sandbox_ok and train_tasks > 0 else "degraded",
-        "appworld_env_url": env_url,
-        "appworld_sandbox_ok": sandbox_ok,
-        "appworld_sandbox_detail": sandbox_detail,
+        "service": "ready" if healthy_urls and train_tasks > 0 else "degraded",
+        "appworld_env_urls": env_urls,
+        "healthy_appworld_urls": healthy_urls,
+        "appworld_sandbox_ok": len(healthy_urls) > 0,
+        "appworld_sandbox_details": {u: detail for u, (_, detail) in checks.items()},
         "appworld_root": appworld_root,
         "train_tasks_available": train_tasks,
         "task_error": task_error,
@@ -169,12 +222,12 @@ def test_relay(req: RelayProbeRequest) -> dict[str, Any]:
 @app.post("/collect")
 def start_collect(req: CollectRequest) -> dict[str, Any]:
     """Start offline AppWorld trajectory collection in the background and save JSONL to disk."""
-    env_url = os.getenv("APPWORLD_ENV_URL", DEFAULT_APPWORLD_ENV_URL)
-    sandbox_ok, sandbox_detail = _check_appworld_server(env_url)
-    if not sandbox_ok:
+    env_urls = _configured_env_urls()
+    healthy_urls = [url for url in env_urls if _check_appworld_server(url)[0]]
+    if not healthy_urls:
         raise HTTPException(
             status_code=503,
-            detail=f"AppWorld sandbox server at {env_url} is unavailable: {sandbox_detail}",
+            detail=f"No healthy AppWorld sandbox server among {env_urls}",
         )
 
     try:
@@ -223,21 +276,37 @@ def start_collect(req: CollectRequest) -> dict[str, Any]:
                 max_output_tokens=8192,
                 max_retries=4,
             )
+            url_pool: queue.Queue[str] = queue.Queue()
+            for url in healthy_urls:
+                url_pool.put(url)
+
+            def _pooled_env_factory(
+                task_id: str, experiment_name: str
+            ) -> BaseAppWorldEnv:
+                return _PooledRemoteAppWorldEnv(
+                    task_id,
+                    experiment_name,
+                    pool=url_pool,
+                    max_interactions=req.max_turns,
+                )
+
             collector_cfg = CollectorConfig(
                 split=req.split,
                 task_limit=req.limit_tasks,
                 rollouts_per_task=req.rollouts_per_task,
                 max_turns=req.max_turns,
-                concurrency=1,
+                concurrency=len(healthy_urls),
                 filter_tgc_only=not req.keep_all,
                 carry_encrypted_reasoning=req.carry_encrypted_reasoning,
-                remote_environment_url=env_url,
+                remote_environment_url=healthy_urls[0],
                 output_jsonl_path=output_path,
                 resume_jsonl_path=journal_path,
             )
             try:
                 with ResponsesAPIClient(client_cfg) as client:
-                    stats = AppWorldTeacherCollector(collector_cfg, client).collect(
+                    stats = AppWorldTeacherCollector(
+                        collector_cfg, client, env_factory=_pooled_env_factory
+                    ).collect(
                         task_ids=task_ids,
                         stop_event=stop_event,
                     )
@@ -265,6 +334,8 @@ def start_collect(req: CollectRequest) -> dict[str, Any]:
         "num_tasks": len(task_ids),
         "rollouts_per_task": req.rollouts_per_task,
         "target_rollouts": len(task_ids) * req.rollouts_per_task,
+        "concurrency": len(healthy_urls),
+        "healthy_appworld_urls": healthy_urls,
         "output_jsonl_path": str(output_path),
         "journal_jsonl_path": str(journal_path),
     }
