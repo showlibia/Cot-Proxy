@@ -7,7 +7,10 @@ Respond on each turn with exactly one fenced Python code block. Omit any surroun
 The environment executes your code, preserves Python variables across turns, and returns the output.
 Use print(...) to inspect results. Start with apis.api_docs.show_app_descriptions() to discover apps.
 Use apis.api_docs.show_api_descriptions(app_name=...) and apis.api_docs.show_api_doc(app_name=..., api_name=...) to learn the APIs you need.
-Use each observation to choose the next action. When you have finished the task, call apis.supervisor.complete_task()."""
+Many list/search APIs are paginated (e.g. page_index, page_limit); always iterate through all pages until empty so you do not miss items.
+Use apis.supervisor.show_profile() and apis.supervisor.show_account_passwords() when user identity or credentials are needed.
+Use each observation to choose the next action.
+When you have finished the task, call apis.supervisor.complete_task(status="success") — if the task asks for a specific answer (e.g. a title, name, or number), pass ONLY the exact concise value (bare number or exact string, not a full sentence) via apis.supervisor.complete_task(answer=..., status="success"). If the task is impossible, call apis.supervisor.complete_task(status="fail")."""
 
 APPWORLD_FEWSHOT_MESSAGES = (
     {
