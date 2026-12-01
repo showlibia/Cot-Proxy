@@ -12,6 +12,7 @@ import httpx
 from dotenv import load_dotenv
 
 from cot_proxy.data import SimpleWhitespaceTokenizer
+from cot_proxy.env.appworld_env import create_appworld_env
 from cot_proxy.eval import (
     OpenAICompletionGenerator,
     compute_holdout_kl_drift,
@@ -44,9 +45,16 @@ class MockTokenizer(SimpleWhitespaceTokenizer):
 
 
 async def _evaluate(args):
+    task_ids = None
+    split_label = args.split
+    if args.splits_json:
+        manifest = json.loads(args.splits_json.read_text(encoding="utf-8"))
+        task_ids = list(manifest["splits"][args.split_key])
+        split_label = args.split_key
     options = {
         "checkpoint": args.checkpoint,
-        "split": args.split,
+        "split": split_label,
+        "task_ids": task_ids,
         "limit": args.limit_tasks,
         "experiment_root": args.output_dir / "sandboxes",
     }
@@ -63,6 +71,12 @@ async def _evaluate(args):
         return await evaluate_appworld(tokenizer, generate, use_mock=True, **options)
 
     from transformers import AutoTokenizer
+
+    remote_url = args.remote_env_url or os.getenv("APPWORLD_ENV_URL") or None
+    if remote_url:
+        options["env_factory"] = lambda tid, exp: create_appworld_env(
+            tid, exp, remote_environment_url=remote_url
+        )
 
     tokenizer = AutoTokenizer.from_pretrained(args.checkpoint)
     async with httpx.AsyncClient(timeout=120.0) as client:
@@ -139,6 +153,20 @@ def main() -> None:
         help="Hugging Face model ID or checkpoint directory used to load the tokenizer.",
     )
     parser.add_argument("--split", default="test_normal")
+    parser.add_argument(
+        "--splits-json",
+        type=Path,
+        help="Optional split manifest (e.g. configs/appworld_project_splits.json) to evaluate a custom task list.",
+    )
+    parser.add_argument(
+        "--split-key",
+        default="val",
+        help="Key under splits in --splits-json (default: val).",
+    )
+    parser.add_argument(
+        "--remote-env-url",
+        help="Optional `appworld serve environment` HTTP URL (or set APPWORLD_ENV_URL).",
+    )
     parser.add_argument(
         "--base-url",
         help="vLLM completion endpoint (default: http://localhost:8000/v1).",
