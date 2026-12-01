@@ -1,12 +1,16 @@
 model: checkpoints/sft/cot_proxy/merged
 train_split: train
-# Supported recipes are dapo, grpo, and rloo.
+# Shared settings. Each recipe below overrides only its listed fields.
 algorithm: dapo
 n_rollouts_per_task: 8
-max_turns: 50
 clip_ratio_low: 0.2
-clip_ratio_high: 0.28
-filter_groups_all_same: true
+clip_ratio_high: 0.2
+ppo_epochs: 1
+ppo_mini_batch_size: null  # null uses the full train batch (one update per collection)
+norm_adv_by_std_in_grpo: true  # false centers without scaling (Dr.GRPO-style)
+entropy_coeff: 0.0
+kl_loss_type: low_var_kl
+filter_groups_all_same: false  # enables the mask-preserving DAPO trainer when true
 loss_agg_mode: token-mean
 kl_loss_coef: 0.001
 enable_thinking: true
@@ -15,8 +19,27 @@ learning_rate: 0.000001
 seed: 42
 agent_loop_config_path: configs/agent_loop_appworld.yaml
 agent_loop_name: appworld
-experiment_root: outputs/appworld/rl
 checkpoint_root: checkpoints/rl
+max_response_length: 32768  # veRL response tensor, including intervening observations
+
+recipes:
+  dapo:
+    clip_ratio_high: 0.28
+    filter_groups_all_same: true  # v0.7.0 DAPO's seq_reward dynamic sampling
+  canopy:
+    n_rollouts_per_task: 32
+    kl_loss_coef: 0.0001
+    learning_rate: 0.000003
+    rollout:
+      temperature: 0.9
+  grpo: {}
+  rloo:
+    n_rollouts_per_task: 6
+    norm_adv_by_std_in_grpo: false  # veRL's RLOO estimator uses unscaled returns
+    kl_loss_coef: 0.0
+    loss_agg_mode: seq-mean-token-mean
+    clip_ratio_low: 0.09090909090909091  # 1 - 1 / (1 + LOOP epsilon)
+    clip_ratio_high: 0.1
 
 rollout:
   name: vllm

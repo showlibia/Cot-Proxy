@@ -4,6 +4,7 @@ from pathlib import Path
 from threading import Event
 
 import httpx
+import pytest
 
 from cot_proxy.env.appworld_env import (
     RemoteAppWorldEnv,
@@ -12,6 +13,37 @@ from cot_proxy.env.appworld_env import (
 )
 from cot_proxy.teacher.collector import AppWorldTeacherCollector, CollectorConfig
 from cot_proxy.teacher.responses_client import ResponsesAPIClient, ResponsesClientConfig
+
+
+@pytest.mark.parametrize(
+    "host,trust",
+    [
+        ("127.0.0.1", False),
+        ("localhost", False),
+        ("[::1]", False),
+        ("remote.example", True),
+    ],
+)
+def test_proxy_policy_and_client_cleanup_on_initialize_failure(
+    monkeypatch, host, trust
+):
+    client_type = httpx.Client
+    clients = []
+
+    def client(**kwargs):
+        assert kwargs["trust_env"] is trust
+        clients.append(client_type(**kwargs))
+        return clients[-1]
+
+    monkeypatch.setattr(httpx, "Client", client)
+    with pytest.raises(httpx.HTTPStatusError):
+        RemoteAppWorldEnv(
+            "task",
+            "exp",
+            remote_environment_url=f"http://{host}:9000",
+            transport=httpx.MockTransport(lambda req: httpx.Response(500)),
+        )
+    assert clients[0].is_closed
 
 
 def test_remote_appworld_adapter_and_dataset_file_loader(

@@ -10,6 +10,7 @@ from tempfile import mkdtemp
 from threading import Lock
 from types import TracebackType
 from typing import Any, Self
+from urllib.parse import urlsplit
 
 import httpx
 
@@ -215,6 +216,8 @@ class RemoteAppWorldEnv(BaseAppWorldEnv):
             base_url=self.base_url,
             timeout=timeout_seconds,
             transport=transport,
+            trust_env=urlsplit(self.base_url).hostname
+            not in {"127.0.0.1", "localhost", "::1"},
         )
         payload = {
             "task_id": task_id,
@@ -266,9 +269,9 @@ class RemoteAppWorldEnv(BaseAppWorldEnv):
             return
         self.closed = True
         try:
-            self._client.post("/close", json={"task_id": self.task_id})
-        except Exception:
-            pass
+            self._client.post(
+                "/close", json={"task_id": self.task_id}
+            ).raise_for_status()
         finally:
             self._client.close()
 

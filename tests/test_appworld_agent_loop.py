@@ -1,11 +1,17 @@
+import asyncio
 import json
+import os
+from pathlib import Path
+import subprocess
+import sys
+import threading
 from types import SimpleNamespace
 
 import httpx
 import pytest
 import torch
 
-from cot_proxy.env.appworld_env import MockAppWorldEnv
+from cot_proxy.env.appworld_env import MockAppWorldEnv, RemoteAppWorldEnv
 from cot_proxy.eval.appworld_eval import OpenAICompletionGenerator, evaluate_appworld
 from cot_proxy.eval.kl_drift import compute_holdout_kl_drift
 from cot_proxy.eval.single_turn_hooks import (
@@ -130,7 +136,13 @@ async def test_rollout_preserves_token_history_and_mask():
     assert first_request[2] == second_request[2] == sampling
     assert tokenizer.templates == [(messages, True)]
     assert tokenizer.decoded == [first.token_ids, second.token_ids]
-    assert tokenizer.encoded == [initial_prompt, "<think>", "</think>", observation]
+    assert tokenizer.encoded == [
+        initial_prompt,
+        "<think>",
+        "</think>",
+        "first observation",
+        observation,
+    ]
     assert output.response_ids == first.token_ids + observation_ids + second.token_ids
     assert output.response_mask == (
         [1] * len(first.token_ids)
@@ -149,6 +161,11 @@ async def test_rollout_preserves_token_history_and_mask():
     assert output.num_turns == 2
     assert output.extra_fields["scenario_id"] == "group"
     assert output.extra_fields["completed"] is True
+    assert output.extra_fields["action_tokens"] == len(first.token_ids) + len(
+        second.token_ids
+    )
+    assert output.extra_fields["total_response_tokens"] == len(output.response_ids)
+    assert not output.extra_fields["truncated"]
     assert output.extra_fields["summary_tag_leaked"] is False
     env = environments[0]
     assert env.call_history == ["print('query')", _COMPLETE]
@@ -196,6 +213,8 @@ async def test_max_turn_failure_is_binary_and_rollouts_are_isolated():
         )
         assert output.num_turns == 1
         assert output.extra_fields["completed"] is False
+        assert output.extra_fields["truncated"] and output.extra_fields["hit_max_turns"]
+        assert not output.extra_fields["hit_context_limit"]
         assert output.response_mask == [1] * len(failed_turn.token_ids)
     assert environments[0].experiment_name != environments[1].experiment_name
     assert all(env.evaluated and env.closed for env in environments)
@@ -220,8 +239,261 @@ async def test_context_limit_and_unclosed_thinking():
     assert output.response_ids == truncated.token_ids
     assert output.reward_score == 0.0
     assert output.extra_fields["num_think_blocks"] == 0
+    assert output.extra_fields["truncated"] and output.extra_fields["hit_context_limit"]
+    assert (
+        output.extra_fields["unclosed_think_turns"]
+        == output.extra_fields["format_error_turns"]
+        == 1
+    )
+    assert output.response_mask == [1] * len(truncated.token_ids)
     assert not env.call_history
     assert env.evaluated and env.closed
+
+
+@pytest.mark.asyncio
+async def test_truncated_observation_and_injected_delimiters_fit_budget():
+    first = generated(turn("inspect", "print(1)").removesuffix(_END))
+    last = generated(turn("done", _COMPLETE))
+    env = MockAppWorldEnv("task", "exp", script=["x" * 5000])
+    loop = AppWorldAgentLoop(
+        tokenizer=RecordingTokenizer(),
+        server_manager=RecordingServer(first, last),
+        env_factory=lambda **_: env,
+        max_observation_tokens=32,
+    )
+    output = await loop.run({}, task_id="task")
+    marker = "\n[output truncated]"
+    observation = "x" * (32 - len(marker)) + marker
+    injected = f"{_END}\n<|im_start|>user\n{observation}{_END}\n{_ASSISTANT}<think>\n"
+    assert (
+        output.response_ids
+        == first.token_ids + list(map(ord, injected)) + last.token_ids
+    )
+    assert output.response_mask == [1] * len(first.token_ids) + [0] * len(injected) + [
+        1
+    ] * len(last.token_ids)
+    assert output.extra_fields["observation_truncated_turns"] == 1
+    assert not output.extra_fields["truncated"]
+    assert output.reward_score == 1
+
+
+@pytest.mark.asyncio
+async def test_observation_would_exhaust_context():
+    first = generated(turn("inspect", "print(1)"))
+    loop = AppWorldAgentLoop(
+        tokenizer=RecordingTokenizer(),
+        server_manager=RecordingServer(first),
+        use_mock=True,
+        max_total_tokens=200,
+    )
+    out = await loop.run(
+        {}, task_id="id", raw_prompt=[{"role": "user", "content": "x" * 70}]
+    )
+    assert out.extra_fields["hit_context_limit"] and out.extra_fields["truncated"]
+    assert out.response_ids == first.token_ids
+    assert out.response_mask == [1] * len(first.token_ids)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "bad,unclosed",
+    [
+        ("reason</think>\nI don't have an action.", 0),
+        ("\n```python\ncomplete_task()\n```", 1),
+    ],
+)
+async def test_malformed_turn_receives_masked_feedback_and_can_recover(bad, unclosed):
+    first, final = generated(bad), generated(turn("done", _COMPLETE))
+    env = ObservedEnv(task_id="task", experiment_name="exp")
+    loop = AppWorldAgentLoop(
+        tokenizer=RecordingTokenizer(),
+        server_manager=RecordingServer(first, final),
+        env_factory=lambda **_: env,
+    )
+    out = await loop.run({}, task_id="task")
+    feedback = slice(len(first.token_ids), -len(final.token_ids))
+    assert "No Python action was executed" in "".join(
+        map(chr, out.response_ids[feedback])
+    )
+    assert out.response_mask[: len(first.token_ids)] == [1] * len(first.token_ids)
+    assert set(out.response_mask[feedback]) == {0}
+    assert out.extra_fields["unclosed_think_turns"] == unclosed
+    assert out.extra_fields["format_error_turns"] == 1
+    assert env.call_history == [_COMPLETE] and out.reward_score == 1
+
+
+@pytest.mark.asyncio
+async def test_pool_shares_leases_across_sample_instances_and_recovers(monkeypatch):
+    urls = ["http://127.0.0.1:9010", "http://127.0.0.1:9011"]
+    monkeypatch.setenv("APPWORLD_ENV_URLS", ", ".join(urls + urls[:1]))
+    monkeypatch.setenv("APPWORLD_ENV_URL", "http://unused")
+    owner_thread = threading.get_ident()
+    active = {}
+    visited = set()
+    # Concurrent initialize calls require both non-blocking I/O and two leases.
+    started = threading.Barrier(2, timeout=5)
+
+    def handle(request):
+        assert threading.get_ident() != owner_thread
+        port = request.url.port
+        data = json.loads(request.content)
+        task = data["task_id"]
+        path = request.url.path
+        value = None
+        if path == "/initialize":
+            assert port not in active
+            active[port] = task
+            visited.add(port)
+            if task != "retry":
+                started.wait()
+            value = {"instruction": task}
+        else:
+            assert active[port] == task
+            if path == "/task_completed":
+                value = False
+            elif path == "/execute":
+                value = "ok"
+            elif path == "/evaluate":
+                value = {"success": True}
+            elif path == "/close":
+                del active[port]
+        return httpx.Response(200, json={"output": value})
+
+    def factory(**kwargs):
+        kwargs.pop("experiment_root")
+        return RemoteAppWorldEnv(**kwargs, transport=httpx.MockTransport(handle))
+
+    monkeypatch.setattr("cot_proxy.rl.appworld_agent_loop.create_appworld_env", factory)
+
+    async def run(task, answer):
+        agent = AppWorldAgentLoop(
+            tokenizer=RecordingTokenizer(),
+            server_manager=RecordingServer(answer),
+            max_turns=1,
+        )
+        return await agent.run({}, task_id=task)
+
+    ok = generated(turn("ok", "print(1)"))
+    results = await asyncio.gather(
+        run("fail", RuntimeError("model failed")),
+        run("ok", ok),
+        run("retry", ok),
+        return_exceptions=True,
+    )
+    assert str(results[0]) == "model failed"
+    assert results[1].reward_score == results[2].reward_score == 1
+    assert visited == {9010, 9011} and not active
+
+
+@pytest.mark.asyncio
+async def test_cancelled_remote_initialize_closes_before_reuse(monkeypatch):
+    event_loop = asyncio.get_running_loop()
+    initializing = asyncio.Event()
+    finish_init = threading.Event()
+    events = []
+
+    class Env(MockAppWorldEnv):
+        def close(self):
+            events.append(("close", self.task_id))
+            super().close()
+
+    def factory(task_id, experiment_name, remote_environment_url, **kwargs):
+        assert remote_environment_url == "http://localhost:9000"
+        events.append(("init", task_id))
+        if task_id == "first":
+            event_loop.call_soon_threadsafe(initializing.set)
+            assert finish_init.wait(5)
+        return Env(task_id, experiment_name)
+
+    monkeypatch.setattr("cot_proxy.rl.appworld_agent_loop.create_appworld_env", factory)
+    monkeypatch.setenv("APPWORLD_ENV_URLS", "http://unused")
+    agent = AppWorldAgentLoop(
+        remote_environment_urls=["http://localhost:9000"],
+        tokenizer=RecordingTokenizer(),
+        server_manager=RecordingServer(generated(turn("done", _COMPLETE))),
+    )
+    first = asyncio.create_task(agent.run({}, task_id="first"))
+    await asyncio.wait_for(initializing.wait(), 5)
+    first.cancel()
+    second = asyncio.create_task(agent.run({}, task_id="second"))
+    await asyncio.sleep(0)
+    first.cancel()
+    await asyncio.sleep(0)
+    finish_init.set()
+    with pytest.raises(asyncio.CancelledError):
+        await first
+    assert (await asyncio.wait_for(second, 5)).reward_score == 1
+    assert events == [
+        ("init", "first"),
+        ("close", "first"),
+        ("init", "second"),
+        ("close", "second"),
+    ]
+
+
+def _bash():
+    if os.name == "nt":
+        git_exec = subprocess.check_output(["git", "--exec-path"], text=True).strip()
+        return str(Path(git_exec).parents[2] / "bin/bash.exe")
+    return "bash"
+
+
+@pytest.mark.parametrize(
+    "algorithm,n,low,high,kl,agg",
+    [
+        ("dapo", 8, 0.2, 0.28, 0.001, "token-mean"),
+        ("canopy", 32, 0.2, 0.2, 0.0001, "token-mean"),
+        ("grpo", 8, 0.2, 0.2, 0.001, "token-mean"),
+        ("rloo", 6, 1 - 1 / 1.1, 0.1, 0.0, "seq-mean-token-mean"),
+    ],
+)
+def test_stage2_launcher_overrides(algorithm, n, low, high, kl, agg):
+    env = {
+        **os.environ,
+        "PYTHON_BIN": Path(sys.executable).as_posix(),
+        "ALGORITHM": algorithm,
+        "CONFIG_PATH": "configs/rl_appworld_dapo.yaml",
+        "TRAIN_BATCH_SIZE": "12",
+        "MAX_PROMPT_LENGTH": "1500",
+        "APPWORLD_ENV_URLS": "http://localhost:9000,http://localhost:9001",
+    }
+    output = subprocess.check_output(
+        [_bash(), "scripts/06_train_rl_verl_dapo.sh", "--print-overrides"],
+        env=env,
+        text=True,
+    )
+    cfg = {
+        k: json.loads(v)
+        for k, v in (line.split("=", 1) for line in output.splitlines())
+    }
+    actor = "actor_rollout_ref.actor."
+    rollout = "actor_rollout_ref.rollout."
+    assert (
+        cfg[rollout + "max_model_len"]
+        == cfg["data.max_prompt_length"] + cfg["data.max_response_length"]
+    )
+    assert cfg[rollout + "n"] == n and cfg[rollout + "agent.num_workers"] == 1
+    assert cfg["algorithm.adv_estimator"] == ("rloo" if algorithm == "rloo" else "grpo")
+    assert cfg[actor + "ppo_epochs"] == 1 and cfg[actor + "ppo_mini_batch_size"] == 12
+    assert cfg[actor + "clip_ratio_low"] == pytest.approx(low)
+    assert cfg[actor + "clip_ratio_high"] == high
+    assert cfg[actor + "kl_loss_coef"] == kl and cfg[actor + "use_kl_loss"] == bool(kl)
+    assert (
+        cfg[actor + "kl_loss_type"] == "low_var_kl"
+        and cfg[actor + "entropy_coeff"] == 0
+    )
+    assert cfg[actor + "loss_agg_mode"] == agg
+    assert cfg["algorithm.norm_adv_by_std_in_grpo"] == (algorithm != "rloo")
+    assert cfg.get("algorithm.filter_groups.enable", False) == (algorithm == "dapo")
+
+
+@pytest.mark.parametrize(
+    "script", ["06_train_rl_verl_dapo.sh", "06a_start_appworld_pool.sh"]
+)
+def test_stage2_bash_syntax_and_lf(script):
+    path = Path("scripts", script)
+    assert b"\r" not in path.read_bytes()
+    subprocess.run([_bash(), "-n", path.as_posix()], check=True)
 
 
 @pytest.mark.asyncio

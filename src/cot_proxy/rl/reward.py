@@ -25,7 +25,7 @@ def compute_batch_rewards(items: Iterable[Mapping[str, Any]]) -> list[float]:
 def filter_all_same_groups(
     rewards_by_group: Mapping[str, Sequence[float]],
 ) -> dict[str, Sequence[float]]:
-    """Keep groups with both terminal successes and failures."""
+    """Keep positive-variance binary TGC groups, as in DAPO's seq_reward filter."""
     return {
         group: rewards
         for group, rewards in rewards_by_group.items()

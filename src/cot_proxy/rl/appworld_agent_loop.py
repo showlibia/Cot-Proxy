@@ -1,8 +1,10 @@
 """Token-in-token-out rollouts for the Qwen ChatML AppWorld policy."""
 
 import asyncio
+import os
 import re
-from collections.abc import Callable
+from collections.abc import Callable, Sequence
+from contextlib import ExitStack
 from dataclasses import dataclass, field
 from functools import partial
 from pathlib import Path
@@ -58,6 +60,24 @@ _WORLD_LOCKS: WeakValueDictionary[asyncio.AbstractEventLoop, asyncio.Lock] = (
 )
 
 EnvFactory = Callable[..., BaseAppWorldEnv]
+_REMOTE_POOLS: WeakValueDictionary[tuple, asyncio.Queue[str]] = WeakValueDictionary()
+
+
+async def _world_call(remote: bool, fn: Callable, *args: Any, **kwargs: Any) -> Any:
+    if not remote:
+        return fn(*args, **kwargs)
+    # A cancelled HTTP operation still runs in its thread. Drain it before
+    # closing the client or leasing the same server to another trajectory.
+    pending = asyncio.create_task(asyncio.to_thread(fn, *args, **kwargs))
+    cancelled = False
+    while not pending.done():
+        try:
+            await asyncio.shield(pending)
+        except asyncio.CancelledError:
+            cancelled = True
+    if cancelled:
+        raise asyncio.CancelledError
+    return pending.result()
 
 
 @dataclass
@@ -94,16 +114,26 @@ class AppWorldAgentLoop(AgentLoopBase):
         max_turns: int = 50,
         max_response_tokens_per_turn: int = 4096,
         max_total_tokens: int = 32768,
+        max_observation_tokens: int = 3000,
+        remote_environment_urls: str | Sequence[str] | None = None,
         experiment_prefix: str = "rl_rollout",
         experiment_root: str | Path = "outputs/appworld/rl",
-        enable_thinking: bool = True,
+        enable_thinking: bool | None = None,
         prefill_think_start: bool = True,
         include_fewshot: bool = True,
         use_mock: bool = False,
         env_factory: EnvFactory | None = None,
         **verl_kwargs: Any,
     ) -> None:
-        if min(max_turns, max_response_tokens_per_turn, max_total_tokens) < 1:
+        if (
+            min(
+                max_turns,
+                max_response_tokens_per_turn,
+                max_total_tokens,
+                max_observation_tokens,
+            )
+            < 1
+        ):
             raise ValueError("AppWorld rollout budgets must be positive")
         if tokenizer is None or server_manager is None:
             raise ValueError("AppWorld rollouts require a tokenizer and server manager")
@@ -123,13 +153,41 @@ class AppWorldAgentLoop(AgentLoopBase):
         self.max_turns = max_turns
         self.max_response_tokens_per_turn = max_response_tokens_per_turn
         self.max_total_tokens = max_total_tokens
+        self.max_observation_tokens = max_observation_tokens
         self.experiment_prefix = experiment_prefix
-        self.enable_thinking = enable_thinking
+        self.enable_thinking = (
+            self.apply_chat_template_kwargs.get("enable_thinking", True)
+            if enable_thinking is None
+            else enable_thinking
+        )
         self.think_prefill = (
-            _THINK_PREFILL if enable_thinking and prefill_think_start else ""
+            _THINK_PREFILL if self.enable_thinking and prefill_think_start else ""
         )
         self.include_fewshot = include_fewshot
-        self._serialize_worlds = env_factory is None and not use_mock
+        urls = (
+            remote_environment_urls
+            or os.getenv("APPWORLD_ENV_URLS")
+            or os.getenv("APPWORLD_ENV_URL")
+            or ()
+        )
+        if isinstance(urls, str):
+            urls = urls.split(",")
+        self.remote_urls = (
+            tuple(sorted({url.strip().rstrip("/") for url in urls if url.strip()}))
+            if env_factory is None and not use_mock
+            else ()
+        )
+        if (
+            self.remote_urls
+            and self.rollout_config
+            and self.rollout_config.agent.num_workers != 1
+        ):
+            raise ValueError(
+                "A shared AppWorld endpoint pool requires rollout.agent.num_workers=1"
+            )
+        self._serialize_worlds = (
+            env_factory is None and not use_mock and not self.remote_urls
+        )
         if env_factory is not None:
             self.env_factory = env_factory
         elif use_mock:
@@ -160,7 +218,7 @@ class AppWorldAgentLoop(AgentLoopBase):
 
     def _observation_ids(
         self, observation: str, generated_text: str, think_prefill: str
-    ) -> list[int]:
+    ) -> tuple[list[int], bool]:
         # EOS can be included in the returned model tokens or omitted by the backend.
         if generated_text.endswith(f"{_TURN_END}\n"):
             separator = ""
@@ -168,10 +226,20 @@ class AppWorldAgentLoop(AgentLoopBase):
             separator = "\n"
         else:
             separator = f"{_TURN_END}\n"
-        return self._encode(
-            f"{separator}<|im_start|>user\n{observation}{_TURN_END}\n"
-            f"{_ASSISTANT_HEADER}{think_prefill}"
-        )
+        prefix = f"{separator}<|im_start|>user\n"
+        suffix = f"{_TURN_END}\n{_ASSISTANT_HEADER}{think_prefill}"
+        content = self._encode(observation)
+        if len(content) <= self.max_observation_tokens:
+            return self._encode(prefix + observation + suffix), False
+        marker = self._encode("\n[output truncated]")
+        if len(marker) > self.max_observation_tokens:
+            marker = self._encode("…")
+        if len(marker) > self.max_observation_tokens:
+            raise ValueError("max_observation_tokens must fit a truncation marker")
+        keep = self.max_observation_tokens - len(marker)
+        return self._encode(prefix) + content[:keep] + marker + self._encode(
+            suffix
+        ), True
 
     @staticmethod
     def _think_stats(
@@ -202,6 +270,20 @@ class AppWorldAgentLoop(AgentLoopBase):
             raise ValueError("AppWorld rollout requires a task_id")
         raw_prompt = kwargs.get("raw_prompt", kwargs.get("prompt"))
         scenario_id = kwargs.get("scenario_id") or extra_info.get("scenario_id")
+        if self.remote_urls:
+            key = (asyncio.get_running_loop(), self.remote_urls)
+            pool = _REMOTE_POOLS.get(key)
+            if pool is None:
+                pool = _REMOTE_POOLS[key] = asyncio.Queue()
+                for url in self.remote_urls:
+                    pool.put_nowait(url)
+            url = await pool.get()
+            try:
+                return await self._run_task(
+                    task_id, scenario_id, raw_prompt, sampling_params, url
+                )
+            finally:
+                pool.put_nowait(url)
         if self._serialize_worlds:
             lock = _WORLD_LOCKS.setdefault(asyncio.get_running_loop(), asyncio.Lock())
             async with lock:
@@ -216,10 +298,21 @@ class AppWorldAgentLoop(AgentLoopBase):
         scenario_id: str | None,
         raw_prompt: Any,
         sampling_params: dict[str, Any],
+        url: str | None = None,
     ) -> AgentLoopOutput:
         experiment_name = f"{self.experiment_prefix}_{task_id}_{uuid4().hex[:8]}"
-        env = self.env_factory(task_id=task_id, experiment_name=experiment_name)
+        stack = ExitStack()
+
+        def open_world() -> BaseAppWorldEnv:
+            options = {"remote_environment_url": url} if url else {}
+            world = self.env_factory(
+                task_id=task_id, experiment_name=experiment_name, **options
+            )
+            stack.callback(world.close)
+            return world
+
         try:
+            env = await _world_call(bool(url), open_world)
             messages = (
                 list(raw_prompt)
                 if raw_prompt is not None
@@ -227,7 +320,7 @@ class AppWorldAgentLoop(AgentLoopBase):
             )
             return await self._rollout(env, scenario_id, messages, sampling_params)
         finally:
-            env.close()
+            await _world_call(bool(url), stack.close)
 
     async def _rollout(
         self,
@@ -257,7 +350,10 @@ class AppWorldAgentLoop(AgentLoopBase):
         think_chars = think_tokens = num_think_blocks = 0
         leaked = False
         generate_time = action_time = 0.0
-        completed = env.task_completed()
+        remote = bool(self.remote_urls)
+        completed = await _world_call(remote, env.task_completed)
+        observation_truncated_turns = unclosed_think_turns = format_error_turns = 0
+        hit_context_limit = budget <= 0
         last_observation_tokens = 0
         turn_params = dict(sampling_params)
         requested_cap = turn_params.pop("max_tokens", None)
@@ -332,25 +428,30 @@ class AppWorldAgentLoop(AgentLoopBase):
             leaked |= detect_summary_leakage(action_text)
             num_turns += 1
             code = ""
-            if not action_text.startswith(_THINK_START) or _THINK_END in action_text:
+            if action_text.startswith(_THINK_START) and _THINK_END not in action_text:
+                unclosed_think_turns += 1
+            else:
                 code = extract_python_action(action_text).code
             if code:
                 start_time = perf_counter()
-                observation, _ = env.step(code)
+                observation, completed = await _world_call(remote, env.step, code)
                 action_time += perf_counter() - start_time
-                completed = env.task_completed()
             else:
+                format_error_turns += 1
                 observation = (
                     "No Python action was executed. Return one fenced Python block."
                 )
 
-            if completed or num_turns == self.max_turns or len(response_ids) >= budget:
+            hit_context_limit = not completed and len(response_ids) >= budget
+            if completed or num_turns == self.max_turns or hit_context_limit:
                 break
-            observation_ids = self._observation_ids(
+            observation_ids, clipped = self._observation_ids(
                 observation, generated_text, think_prefill
             )
             if len(response_ids) + len(observation_ids) >= budget:
+                hit_context_limit = True
                 break
+            observation_truncated_turns += int(clipped)
             last_observation_tokens = len(observation_ids)
             response_ids.extend(observation_ids)
             response_mask.extend([0] * len(observation_ids))
@@ -358,7 +459,7 @@ class AppWorldAgentLoop(AgentLoopBase):
                 response_logprobs.extend([0.0] * len(observation_ids))
 
         start_time = perf_counter()
-        result = env.evaluate()
+        result = await _world_call(remote, env.evaluate)
         metrics = AgentLoopMetrics(
             generate_sequences=generate_time,
             tool_calls=action_time,
@@ -378,6 +479,15 @@ class AppWorldAgentLoop(AgentLoopBase):
                 "sgc": result.sgc,
                 "num_turns": num_turns,
                 "completed": result.completed,
+                "truncated": not completed
+                and (hit_context_limit or num_turns == self.max_turns),
+                "hit_max_turns": not completed and num_turns == self.max_turns,
+                "hit_context_limit": not completed and hit_context_limit,
+                "observation_truncated_turns": observation_truncated_turns,
+                "action_tokens": sum(response_mask),
+                "total_response_tokens": len(response_ids),
+                "unclosed_think_turns": unclosed_think_turns,
+                "format_error_turns": format_error_turns,
                 "summary_tag_leaked": leaked,
                 "task_id": env.task_id,
                 "scenario_id": result.details.get("scenario_id")

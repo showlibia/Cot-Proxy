@@ -7,41 +7,50 @@
 set -euo pipefail
 
 export PYTHONPATH="$PWD/src${VERL_ROOT:+:$VERL_ROOT}${PYTHONPATH:+:$PYTHONPATH}"
+python_bin="${PYTHON_BIN:-python3}"
 
 launch_config="$(
-    python3 - "${CONFIG_PATH:-configs/rl_appworld_dapo.yaml}" <<'PY'
+    "$python_bin" - "${CONFIG_PATH:-configs/rl_appworld_dapo.yaml}" <<'PY'
 import json
 import os
 import sys
 from pathlib import Path
 
-from cot_proxy.schemas import load_yaml_config
+import yaml
 
-config = load_yaml_config(sys.argv[1])
+sys.stdout.reconfigure(newline="\n")
+config = yaml.safe_load(Path(sys.argv[1]).read_text(encoding="utf-8"))
 algorithm = os.getenv("ALGORITHM") or config["algorithm"]
-if algorithm not in ("dapo", "grpo", "rloo"):
-    raise SystemExit("ALGORITHM must be dapo, grpo, or rloo.")
+if algorithm not in ("dapo", "canopy", "grpo", "rloo"):
+    raise SystemExit("ALGORITHM must be dapo, canopy, grpo, or rloo.")
+recipe = config.get("recipes", {}).get(algorithm, {})
+rollout = {**config["rollout"], **recipe.get("rollout", {})}
+config.update(recipe)
 
 agent_config = Path(config["agent_loop_config_path"]).resolve()
 agent_name = config["agent_loop_name"]
-agent = next(item for item in load_yaml_config(agent_config) if item["name"] == agent_name)
-response_length = agent["max_total_tokens"]
+agents = yaml.safe_load(agent_config.read_text(encoding="utf-8"))
+agent = next(item for item in agents if item["name"] == agent_name)
+response_length = config.get("max_response_length", agent["max_total_tokens"])
 prompt_length = int(os.getenv("MAX_PROMPT_LENGTH", "2048"))
 train_batch = int(os.getenv("TRAIN_BATCH_SIZE", "8"))
-rollout = config["rollout"]
 clip_low = config["clip_ratio_low"]
-clip_high = config["clip_ratio_high"] if algorithm == "dapo" else clip_low
+clip_high = config["clip_ratio_high"]
+if config["n_rollouts_per_task"] < 2:
+    raise SystemExit("Group advantages require at least two rollouts per task.")
 actor_prefix = "actor_rollout_ref.actor"
 rollout_prefix = "actor_rollout_ref.rollout"
 overrides = {
     "algorithm.adv_estimator": "rloo" if algorithm == "rloo" else "grpo",
     "algorithm.use_kl_in_reward": False,
+    "algorithm.norm_adv_by_std_in_grpo": config.get("norm_adv_by_std_in_grpo", True),
     "critic.enable": False,
     "data.train_files": os.getenv("TRAIN_PARQUET", f"data/rl/appworld_{config['train_split']}.parquet"),
     "data.val_files": os.getenv("VAL_PARQUET", "data/rl/appworld_dev.parquet"),
     "data.max_prompt_length": prompt_length,
     "data.max_response_length": response_length,
     "data.return_raw_chat": True,
+    "data.filter_overlong_prompts": True,
     "data.seed": config["seed"],
     "++data.apply_chat_template_kwargs.enable_thinking": config["enable_thinking"],
     "data.train_batch_size": train_batch,
@@ -53,10 +62,13 @@ overrides = {
     f"{actor_prefix}.clip_ratio": clip_low,
     f"{actor_prefix}.clip_ratio_low": clip_low,
     f"{actor_prefix}.clip_ratio_high": clip_high,
-    f"{actor_prefix}.use_kl_loss": True,
+    f"{actor_prefix}.use_kl_loss": config["kl_loss_coef"] > 0,
     f"{actor_prefix}.kl_loss_coef": config["kl_loss_coef"],
+    f"{actor_prefix}.kl_loss_type": config.get("kl_loss_type", "low_var_kl"),
+    f"{actor_prefix}.entropy_coeff": config.get("entropy_coeff", 0.0),
     f"{actor_prefix}.loss_agg_mode": config["loss_agg_mode"],
-    f"{actor_prefix}.ppo_mini_batch_size": train_batch,
+    f"{actor_prefix}.ppo_mini_batch_size": config.get("ppo_mini_batch_size") or train_batch,
+    f"{actor_prefix}.ppo_epochs": config.get("ppo_epochs", 1),
     f"{actor_prefix}.use_dynamic_bsz": True,
     f"{actor_prefix}.ppo_max_token_len_per_gpu": prompt_length + response_length,
     f"{rollout_prefix}.name": rollout["name"],
@@ -66,7 +78,7 @@ overrides = {
     f"{rollout_prefix}.top_p": rollout["top_p"],
     f"{rollout_prefix}.gpu_memory_utilization": rollout["gpu_memory_utilization"],
     f"{rollout_prefix}.tensor_model_parallel_size": int(os.getenv("ROLLOUT_TP_SIZE", "1")),
-    f"{rollout_prefix}.max_model_len": response_length,
+    f"{rollout_prefix}.max_model_len": prompt_length + response_length,
     f"{rollout_prefix}.multi_turn.enable": True,
     f"{rollout_prefix}.agent.default_agent_loop": agent_name,
     f"{rollout_prefix}.agent.agent_loop_config_path": str(agent_config),
@@ -81,7 +93,18 @@ overrides = {
     "trainer.save_freq": 10,
     "trainer.test_freq": 10,
 }
-if algorithm == "dapo":
+if rollout["name"] == "vllm":
+    # v0.7.0's async server resets its local max_model_len from HF config
+    # before merging engine_kwargs into the vLLM CLI arguments.
+    overrides[f"++{rollout_prefix}.engine_kwargs.vllm.max_model_len"] = "${actor_rollout_ref.rollout.max_model_len}"
+url_env = os.getenv("APPWORLD_ENV_URLS") or os.getenv("APPWORLD_ENV_URL")
+if url_env or agent.get("remote_environment_urls"):
+    # One Ray actor owns the queue. Its sample coroutines still run concurrently.
+    overrides[f"{rollout_prefix}.agent.num_workers"] = 1
+if url_env:
+    overrides["++ray_kwargs.ray_init.runtime_env.env_vars.APPWORLD_ENV_URLS"] = url_env
+use_dapo = algorithm == "dapo" or config.get("filter_groups_all_same", False)
+if use_dapo:
     overrides.update(
         {
             "hydra.searchpath": ["pkg://verl.trainer.config"],
@@ -92,20 +115,25 @@ if algorithm == "dapo":
         }
     )
 
-print(algorithm)
+print("dapo" if use_dapo else "ppo")
 for key, value in overrides.items():
     print(f"{key}={json.dumps(value)}")
 PY
 )"
 mapfile -t launch < <(printf '%s\n' "$launch_config")
 
+if [[ "${1:-}" == --print-overrides ]]; then
+    printf '%s\n' "${launch[@]:1}"
+    exit 0
+fi
+
 if [[ "${launch[0]}" != dapo ]]; then
-    exec python3 -m verl.trainer.main_ppo "${launch[@]:1}" "$@"
+    exec "$python_bin" -m verl.trainer.main_ppo "${launch[@]:1}" "$@"
 fi
 
 # The v0.7.0 DAPO recipe implements group filtering. In a private copy, retain
 # the AgentLoop mask so injected observations stay outside the policy loss.
-exec python3 - "${launch[@]:1}" "$@" <<'PY'
+exec "$python_bin" - "${launch[@]:1}" "$@" <<'PY'
 import os
 import shutil
 import subprocess

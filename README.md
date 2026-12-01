@@ -142,9 +142,25 @@ done
 
 `NPROC_PER_NODE` selects the number of 80 GB GPUs available on the node. Serve each merged checkpoint and evaluate on `dev` as in Step 0. Advance the CoT-Proxy checkpoint when it loads as a standalone model, matches or improves base and action-only TGC and SGC on `dev`, and meets the drift, summary leakage, and capability tolerances set for the experiment. Keep `test_normal` out of checkpoint selection.
 
-### 4. Train Stage 2 with multi-turn DAPO
+### 4. Train Stage 2 with multi-turn AppWorld RL
 
-Stop the standalone evaluation server before training on the same GPUs. Stage 2 starts from `checkpoints/sft/cot_proxy/merged`, enables thinking, and samples eight rollouts per prompt. DAPO uses GRPO advantages, `0.2`/`0.28` asymmetric clipping, token-mean loss, KL coefficient `0.001`, and dynamic sampling that filters groups with identical terminal TGC.
+Stop the standalone evaluation server before reusing its GPUs. Stage 2 starts from `checkpoints/sft/cot_proxy/merged`. For concurrent rollouts, run the following in a separate terminal on the rollout node. Set `APPWORLD_ROOT` to the installed benchmark data root. The helper runs one `appworld serve environment` process per port, waits for HTTP readiness, and prints an export to copy into the training shell. Ctrl-C stops the pool. AppWorld's CLI binds all interfaces, so use ports on a private node.
+
+```bash
+APPWORLD_ROOT=/path/to/appworld APPWORLD_VENV=/path/to/appworld-venv \
+  BASE_PORT=9000 bash scripts/06a_start_appworld_pool.sh 8
+```
+
+Use `APPWORLD_BIN` to specify the executable directly. The trainer accepts `remote_environment_urls` in `configs/agent_loop_appworld.yaml`, then `APPWORLD_ENV_URLS`, then `APPWORLD_ENV_URL`, in that order. Dedicate the endpoints to one training job. One asynchronous Ray rollout worker leases one sandbox per trajectory, so samples of the same task can run concurrently on different ports. With no URLs, each worker serializes its local AppWorld SDK calls.
+
+| `ALGORITHM` | Advantage and rollouts per task | Clip low / high | Loss aggregation | Actor KL |
+|---|---|---|---|---|
+| `dapo` | Normalized GRPO, 8, resample identical-TGC groups | 0.2 / 0.28 | Token mean | 0.001 |
+| `canopy` | Normalized GRPO, 32 | 0.2 / 0.2 | Token mean | 0.0001 |
+| `grpo` | Normalized GRPO, 8 | 0.2 / 0.2 | Token mean | 0.001 |
+| `rloo` | Leave-one-out baseline, 6 | 1 − 1/1.1 / 0.1 | Mean of per-trajectory token means | 0 |
+
+All four use binary terminal TGC, zero entropy bonus, and one PPO epoch with a full training minibatch by default. Nonzero KL uses `low_var_kl`. The RLOO port adopts Cot-Proxy's single-update schedule and binary reward. LOOP's defaults are two epochs, a fractional test-pass reward, and an absolute-advantage filter of 0.01 with worker-count rounding. Here, uniform RLOO groups contribute zero policy advantage. Setting `filter_groups_all_same: true` in a recipe enables veRL's mixed-group resampling. For Dr.GRPO-style training, set `norm_adv_by_std_in_grpo: false` and `loss_agg_mode: seq-mean-token-sum-norm` in the GRPO recipe. [CANOPY AppWorld launcher](https://github.com/AlibabaResearch/SignalCoverageRL/blob/efaa55b4d98b7457ff1a3dc4d2195073fda78c67/run_scripts/appworld/train/appworld_grpo_qwen3_14b_8nodes_0118.sh) · [LOOP training defaults](https://github.com/apple-aiml-research/ml-loop/blob/f14107a976e5793990329d3193df4742076c5a1d/phi_agents/rl/conf/rl/params/default.yaml)
 
 ```bash
 # Short live smoke run. Use a separate checkpoint directory.
@@ -154,7 +170,7 @@ ALGORITHM=dapo NPROC_PER_NODE=8 bash scripts/06_train_rl_verl_dapo.sh \
 ALGORITHM=dapo NPROC_PER_NODE=8 bash scripts/06_train_rl_verl_dapo.sh
 ```
 
-`ALGORITHM=grpo` and `ALGORITHM=rloo` select veRL's `main_ppo` with the corresponding advantage estimator. DAPO uses the v0.7.0 source recipe for group filtering. The launcher prepares a temporary copy that preserves the AgentLoop observation mask. [veRL DAPO recipe](https://github.com/verl-project/verl/tree/v0.7.0/recipe/dapo)
+Use a veRL v0.7.0 checkout and set `VERL_ROOT` to its root for DAPO. CANOPY, GRPO, and RLOO default to `main_ppo`. DAPO's private trainer copy preserves the AgentLoop mask. Pass `--print-overrides` to inspect the effective launch settings. The engine context is prompt plus response length. `max_total_tokens` independently caps each trajectory, and `max_observation_tokens` caps each observation at 3,000 tokens including its truncation marker. Sampled tokens, including model-emitted stops and malformed turns, receive loss. Injected observations, headers, thinking prefills, delimiters, and padding receive zero loss. Turn and context limits retain the sampled prefix for training. [veRL DAPO recipe](https://github.com/verl-project/verl/tree/v0.7.0/recipe/dapo)
 
 Before scaling, confirm the live smoke run yields both TGC outcomes, preserves observation masks, applies an optimizer update with finite loss and KL, and saves a resumable checkpoint. Select the final checkpoint on `dev` using TGC, SGC, and the same capability checks as Stage 1.
 

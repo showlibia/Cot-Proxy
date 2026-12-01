@@ -3,4 +3,9 @@
   max_turns: 50
   max_response_tokens_per_turn: 4096
   max_total_tokens: 32768
+  max_observation_tokens: 3000  # content including the truncation marker
+  # List of dedicated sandbox URLs, or supply APPWORLD_ENV_URLS (comma-separated)
+  # or APPWORLD_ENV_URL. Leave unset for the serialized local SDK.
+  remote_environment_urls: null
   experiment_prefix: rl_rollout
+  experiment_root: outputs/appworld/rl
