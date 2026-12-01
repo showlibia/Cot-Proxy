@@ -110,3 +110,13 @@ def test_filter_trajectories_and_mine_hard_sft_tasks(tmp_path: Path) -> None:
         "a_2",
         "a_3",
     ]
+
+
+def test_read_jsonl_supports_gzip(tmp_path: Path) -> None:
+    import gzip
+    from cot_proxy.schemas import read_jsonl
+
+    gz = tmp_path / "sample.jsonl.gz"
+    with gzip.open(gz, "wt", encoding="utf-8") as fh:
+        fh.write('{"a": 1}\n\n{"b": "ok"}\n')
+    assert list(read_jsonl(gz)) == [{"a": 1}, {"b": "ok"}]

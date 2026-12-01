@@ -1,5 +1,6 @@
 """Records and file formats shared by the CoT-Proxy pipeline."""
 
+import gzip
 import json
 from collections.abc import Iterable, Iterator
 from pathlib import Path
@@ -114,8 +115,10 @@ def load_yaml_config(path: str | Path) -> Any:
 
 
 def read_jsonl(path: str | Path) -> Iterator[dict[str, Any]]:
-    """Yield JSON objects from a UTF-8 file, skipping blank lines."""
-    with Path(path).open(encoding="utf-8") as source:
+    """Yield JSON objects from a UTF-8 JSONL (or .jsonl.gz) file, skipping blank lines."""
+    p = Path(path)
+    opener = gzip.open if p.suffix == ".gz" else Path.open
+    with opener(p, "rt", encoding="utf-8") as source:
         for line_number, line in enumerate(source, start=1):
             if not line.strip():
                 continue

@@ -19,3 +19,4 @@ checkpoints/
 /data/
 *.parquet
 *.jsonl
+!datasets/offline/**
