@@ -6,6 +6,7 @@ from cot_proxy.data.splits import (
     ScenarioMeta,
     build_stratified_appworld_splits,
     combine_rl_task_ids,
+    filter_rl_tasks_by_probe,
     filter_trajectories_by_task_ids,
     mine_hard_sft_tasks,
 )
@@ -120,3 +121,120 @@ def test_read_jsonl_supports_gzip(tmp_path: Path) -> None:
     with gzip.open(gz, "wt", encoding="utf-8") as fh:
         fh.write('{"a": 1}\n\n{"b": "ok"}\n')
     assert list(read_jsonl(gz)) == [{"a": 1}, {"b": "ok"}]
+
+
+def test_filter_rl_tasks_by_probe_drops_saturated_and_keeps_zero_and_mixed() -> None:
+    rows = []
+    # t_sat: 8/8 = 1.0 -> drop
+    for r in range(8):
+        rows.append(
+            {
+                "task_id": "t_sat",
+                "rollout_idx": r,
+                "tgc": 1.0,
+                "num_turns": 6,
+                "completed": True,
+                "summary_tag_leaked": False,
+            }
+        )
+    # t_mix: 3/8 = 0.375 -> keep (mixed_variance)
+    for r in range(8):
+        rows.append(
+            {
+                "task_id": "t_mix",
+                "rollout_idx": r,
+                "tgc": 1.0 if r < 3 else 0.0,
+                "num_turns": 10,
+                "completed": r < 5,
+                "summary_tag_leaked": r == 0,
+            }
+        )
+    # t_zero: 0/8 = 0.0 -> keep (zero_pass, for n=32 RL unlocking)
+    for r in range(8):
+        rows.append(
+            {
+                "task_id": "t_zero",
+                "rollout_idx": r,
+                "tgc": 0.0,
+                "num_turns": 15,
+                "completed": False,
+                "summary_tag_leaked": False,
+            }
+        )
+    # t_excl: explicitly excluded
+    for r in range(8):
+        rows.append({"task_id": "t_excl", "rollout_idx": r, "tgc": 0.0})
+
+    result = filter_rl_tasks_by_probe(
+        rows,
+        drop_pass_rate_at_or_above=1.0,
+        min_pass_rate=0.0,
+        exclude_task_ids=["t_excl"],
+    )
+    assert result["num_evaluated_tasks"] == 4
+    assert result["num_selected_tasks"] == 2
+    assert result["num_mixed_variance_tasks"] == 1
+    assert result["num_zero_pass_tasks"] == 1
+    assert result["num_dropped_saturated"] == 1
+    assert result["num_dropped_excluded"] == 1
+    assert result["selected_task_ids"] == ["t_zero", "t_mix"]
+    assert result["dropped_saturated_task_ids"] == ["t_sat"]
+    by_id = {row["task_id"]: row for row in result["per_task"]}
+    assert by_id["t_mix"]["summary_leakage_rate"] == 0.125
+    assert by_id["t_mix"]["completed_rate"] == 0.625
+
+
+def test_probe_script_mock_drops_all_100_percent_and_writes_manifest(
+    tmp_path: Path,
+) -> None:
+    import json
+    import os
+    import subprocess
+    import sys
+
+    splits_file = tmp_path / "splits.json"
+    splits_file.write_text(
+        json.dumps(
+            {
+                "splits": {
+                    "sft": ["s_1", "s_2"],
+                    "rl_unseen": ["r_1"],
+                    "val": ["v_1"],
+                }
+            }
+        ),
+        encoding="utf-8",
+    )
+    out_dir = tmp_path / "probe_out"
+    parquet_path = tmp_path / "filtered.parquet"
+    env = {**os.environ, "PYTHONPATH": str(Path("src").resolve())}
+    subprocess.run(
+        [
+            sys.executable,
+            "scripts/05b_mine_rl_hard_tasks.py",
+            "--splits-json",
+            str(splits_file),
+            "--probe-splits",
+            "sft,rl_unseen",
+            "--checkpoint",
+            "mock-ckpt",
+            "--rollouts-per-task",
+            "8",
+            "--output-dir",
+            str(out_dir),
+            "--rl-output-parquet",
+            str(parquet_path),
+            "--use-mock",
+        ],
+        env=env,
+        check=True,
+    )
+    manifest = json.loads(
+        (out_dir / "filtered_rl_tasks.json").read_text(encoding="utf-8")
+    )
+    # Mock always completes -> 8/8 = 100% -> all 3 candidate tasks dropped, val untouched.
+    assert manifest["num_candidate_tasks"] == 3
+    assert manifest["num_dropped_saturated"] == 3
+    assert manifest["num_selected_tasks"] == 0
+    assert sorted(manifest["dropped_saturated_task_ids"]) == ["r_1", "s_1", "s_2"]
+    assert not parquet_path.exists()

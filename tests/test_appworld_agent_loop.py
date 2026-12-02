@@ -439,15 +439,15 @@ def _bash():
 
 
 @pytest.mark.parametrize(
-    "algorithm,n,low,high,kl,agg",
+    "algorithm,n,low,high,kl,agg,filter_groups",
     [
-        ("dapo", 8, 0.2, 0.28, 0.001, "token-mean"),
-        ("canopy", 32, 0.2, 0.2, 0.0001, "token-mean"),
-        ("grpo", 8, 0.2, 0.2, 0.001, "token-mean"),
-        ("rloo", 6, 1 - 1 / 1.1, 0.1, 0.0, "seq-mean-token-mean"),
+        ("dapo", 8, 0.2, 0.28, 0.001, "token-mean", True),
+        ("canopy", 32, 0.2, 0.2, 0.0001, "token-mean", False),
+        ("grpo", 32, 0.2, 0.2, 0.001, "token-mean", True),
+        ("rloo", 6, 1 - 1 / 1.1, 0.1, 0.0, "seq-mean-token-mean", False),
     ],
 )
-def test_stage2_launcher_overrides(algorithm, n, low, high, kl, agg):
+def test_stage2_launcher_overrides(algorithm, n, low, high, kl, agg, filter_groups):
     env = {
         **os.environ,
         "PYTHON_BIN": Path(sys.executable).as_posix(),
@@ -484,7 +484,28 @@ def test_stage2_launcher_overrides(algorithm, n, low, high, kl, agg):
     )
     assert cfg[actor + "loss_agg_mode"] == agg
     assert cfg["algorithm.norm_adv_by_std_in_grpo"] == (algorithm != "rloo")
-    assert cfg.get("algorithm.filter_groups.enable", False) == (algorithm == "dapo")
+    assert cfg.get("algorithm.filter_groups.enable", False) is filter_groups
+
+
+def test_stage2_launcher_env_overrides_n_rollouts_and_filter_groups():
+    env = {
+        **os.environ,
+        "PYTHON_BIN": Path(sys.executable).as_posix(),
+        "ALGORITHM": "grpo",
+        "N_ROLLOUTS": "16",
+        "FILTER_GROUPS": "false",
+    }
+    output = subprocess.check_output(
+        [_bash(), "scripts/06_train_rl_verl_dapo.sh", "--print-overrides"],
+        env=env,
+        text=True,
+    )
+    cfg = {
+        k: json.loads(v)
+        for k, v in (line.split("=", 1) for line in output.splitlines())
+    }
+    assert cfg["actor_rollout_ref.rollout.n"] == 16
+    assert "algorithm.filter_groups.enable" not in cfg
 
 
 @pytest.mark.parametrize(

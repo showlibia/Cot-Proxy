@@ -34,6 +34,13 @@ agent = next(item for item in agents if item["name"] == agent_name)
 response_length = config.get("max_response_length", agent["max_total_tokens"])
 prompt_length = int(os.getenv("MAX_PROMPT_LENGTH", "2048"))
 train_batch = int(os.getenv("TRAIN_BATCH_SIZE", "8"))
+if os.getenv("N_ROLLOUTS"):
+    config["n_rollouts_per_task"] = int(os.environ["N_ROLLOUTS"])
+if os.getenv("FILTER_GROUPS"):
+    raw_filter = os.environ["FILTER_GROUPS"].strip().lower()
+    if raw_filter not in ("true", "false", "1", "0"):
+        raise SystemExit("FILTER_GROUPS must be true, false, 1, or 0.")
+    config["filter_groups_all_same"] = raw_filter in ("true", "1")
 clip_low = config["clip_ratio_low"]
 clip_high = config["clip_ratio_high"]
 if config["n_rollouts_per_task"] < 2:

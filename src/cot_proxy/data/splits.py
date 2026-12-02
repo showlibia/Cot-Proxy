@@ -247,6 +247,97 @@ def mine_hard_sft_tasks(
     }
 
 
+def filter_rl_tasks_by_probe(
+    rollout_results: Sequence[Mapping[str, Any]],
+    *,
+    drop_pass_rate_at_or_above: float = 1.0,
+    min_pass_rate: float = 0.0,
+    exclude_task_ids: Sequence[str] = (),
+) -> dict[str, Any]:
+    """Filter Stage 2 RL candidate tasks from k-rollout SFT probe results.
+
+    By default drops saturated tasks with 100% pass rate (pass_rate >= 1.0)
+    while retaining both mixed-variance (0 < pass_rate < 1.0) and zero-pass
+    (pass_rate == 0.0) tasks so larger-group RL (e.g. n=32 with dynamic group
+    filtering) can unlock hard tasks without wasting rollouts on saturated ones.
+    """
+    if not (0.0 <= min_pass_rate <= drop_pass_rate_at_or_above <= 1.0):
+        raise ValueError(
+            "Pass rate bounds must satisfy 0 <= min_pass_rate <= drop_pass_rate_at_or_above <= 1"
+        )
+    excluded = {str(tid).strip() for tid in exclude_task_ids if str(tid).strip()}
+    grouped: dict[str, list[Mapping[str, Any]]] = defaultdict(list)
+    for row in rollout_results:
+        grouped[str(row["task_id"])].append(row)
+
+    per_task: list[dict[str, Any]] = []
+    for task_id, rows in sorted(grouped.items()):
+        n = len(rows)
+        successes = sum(1 for r in rows if float(r.get("tgc", 0.0)) >= 1.0)
+        rate = successes / n if n else 0.0
+        avg_turns = sum(float(r.get("num_turns", 0)) for r in rows) / n if n else 0.0
+        completed_rate = (
+            sum(1 for r in rows if bool(r.get("completed", False))) / n if n else 0.0
+        )
+        leakage_rate = (
+            sum(1 for r in rows if bool(r.get("summary_tag_leaked", False))) / n
+            if n
+            else 0.0
+        )
+        if task_id in excluded:
+            bucket = "excluded"
+            selected = False
+        elif rate >= drop_pass_rate_at_or_above:
+            bucket = "saturated"
+            selected = False
+        elif rate < min_pass_rate:
+            bucket = "below_min"
+            selected = False
+        elif rate == 0.0:
+            bucket = "zero_pass"
+            selected = True
+        else:
+            bucket = "mixed_variance"
+            selected = True
+
+        per_task.append(
+            {
+                "task_id": task_id,
+                "num_rollouts": n,
+                "successes": successes,
+                "pass_rate": round(rate, 4),
+                "avg_num_turns": round(avg_turns, 2),
+                "completed_rate": round(completed_rate, 4),
+                "summary_leakage_rate": round(leakage_rate, 4),
+                "bucket": bucket,
+                "selected_for_rl": selected,
+            }
+        )
+
+    selected_rows = sorted(
+        (r for r in per_task if r["selected_for_rl"]),
+        key=lambda r: (r["pass_rate"], r["task_id"]),
+    )
+    return {
+        "drop_pass_rate_at_or_above": drop_pass_rate_at_or_above,
+        "min_pass_rate": min_pass_rate,
+        "num_evaluated_tasks": len(per_task),
+        "num_selected_tasks": len(selected_rows),
+        "num_mixed_variance_tasks": sum(
+            1 for r in per_task if r["bucket"] == "mixed_variance"
+        ),
+        "num_zero_pass_tasks": sum(1 for r in per_task if r["bucket"] == "zero_pass"),
+        "num_dropped_saturated": sum(1 for r in per_task if r["bucket"] == "saturated"),
+        "num_dropped_below_min": sum(1 for r in per_task if r["bucket"] == "below_min"),
+        "num_dropped_excluded": sum(1 for r in per_task if r["bucket"] == "excluded"),
+        "selected_task_ids": [r["task_id"] for r in selected_rows],
+        "dropped_saturated_task_ids": [
+            r["task_id"] for r in per_task if r["bucket"] == "saturated"
+        ],
+        "per_task": per_task,
+    }
+
+
 def combine_rl_task_ids(
     rl_unseen_task_ids: Sequence[str],
     mined_hard_sft_task_ids: Sequence[str],
