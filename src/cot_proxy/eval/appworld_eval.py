@@ -176,6 +176,8 @@ async def evaluate_appworld(
     env_factory: EnvFactory | None = None,
     limit: int | None = None,
     output_dir: str | Path | None = None,
+    remote_environment_urls: Sequence[str] | None = None,
+    save_rollouts: bool = True,
 ) -> EvalSummary:
     """Evaluate one rollout per task on an SDK split or an explicit task list."""
     if limit is not None and limit < 0:
@@ -187,6 +189,8 @@ async def evaluate_appworld(
     )
     if len(set(selected)) != len(selected):
         raise ValueError("AppWorld evaluation task IDs must be unique")
+    rollout_traces: list[dict[str, Any]] = []
+    capture_traces = output_dir is not None and save_rollouts
     loop = AppWorldAgentLoop(
         tokenizer=tokenizer,
         server_manager=generator
@@ -202,6 +206,8 @@ async def evaluate_appworld(
         experiment_root=experiment_root,
         use_mock=use_mock,
         env_factory=env_factory,
+        remote_environment_urls=remote_environment_urls,
+        on_rollout=rollout_traces.append if capture_traces else None,
     )
     params = {"temperature": 0.6, "top_p": 0.95}
     if sampling_params is not None:
@@ -222,4 +228,9 @@ async def evaluate_appworld(
     )
     if output_dir is not None:
         write_appworld_report(summary, output_dir)
+        if capture_traces:
+            out = Path(output_dir)
+            write_jsonl(out / "rollouts.jsonl.gz", rollout_traces)
+            bad_cases = [t for t in rollout_traces if float(t.get("tgc", 0.0)) < 1.0]
+            write_jsonl(out / "bad_cases.jsonl", bad_cases)
     return summary

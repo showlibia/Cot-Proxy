@@ -3,19 +3,21 @@
 import asyncio
 import os
 import re
-from collections.abc import Callable, Sequence
+import threading
+from collections.abc import Callable, Mapping, Sequence
 from contextlib import ExitStack
 from dataclasses import dataclass, field
 from functools import partial
 from pathlib import Path
 from time import perf_counter
-from typing import Any
+from typing import Any, Literal
 from uuid import uuid4
 from weakref import WeakValueDictionary
 
 from ..env.action_parser import detect_summary_leakage, extract_python_action
 from ..env.appworld_env import BaseAppWorldEnv, create_appworld_env
 from ..env.prompts import build_initial_messages
+from ..schemas import append_jsonl
 from .reward import compute_score
 
 try:
@@ -60,7 +62,50 @@ _WORLD_LOCKS: WeakValueDictionary[asyncio.AbstractEventLoop, asyncio.Lock] = (
 )
 
 EnvFactory = Callable[..., BaseAppWorldEnv]
+RolloutLogMode = Literal["off", "failures_only", "all"]
 _REMOTE_POOLS: WeakValueDictionary[tuple, asyncio.Queue[str]] = WeakValueDictionary()
+_LOG_LOCKS: dict[Path, threading.Lock] = {}
+_LOG_LOCKS_GUARD = threading.Lock()
+_TRACEBACK_MARKERS = ("Traceback (most recent call last):", "Execution failed.")
+
+
+def _log_lock_for(path: Path) -> threading.Lock:
+    resolved = path.resolve()
+    with _LOG_LOCKS_GUARD:
+        lock = _LOG_LOCKS.get(resolved)
+        if lock is None:
+            lock = _LOG_LOCKS[resolved] = threading.Lock()
+        return lock
+
+
+def _extract_think_text(action_text: str) -> str:
+    if action_text.startswith(_THINK_START) and _THINK_END in action_text:
+        return action_text.removeprefix(_THINK_START).partition(_THINK_END)[0].strip()
+    if action_text.startswith(_THINK_START):
+        return action_text.removeprefix(_THINK_START).strip()
+    return ""
+
+
+def _extract_eval_failures(details: Mapping[str, Any]) -> list[str]:
+    failures: list[str] = []
+    for key in ("fails", "failed_tests", "failures"):
+        raw = details.get(key)
+        if isinstance(raw, list):
+            for item in raw:
+                if isinstance(item, Mapping):
+                    label = (
+                        item.get("label")
+                        or item.get("requirement")
+                        or item.get("message")
+                        or item.get("name")
+                    )
+                    failures.append(str(label) if label else str(item))
+                else:
+                    failures.append(str(item))
+        elif isinstance(raw, Mapping):
+            for name, detail in raw.items():
+                failures.append(f"{name}: {detail}")
+    return failures[:20]
 
 
 async def _world_call(remote: bool, fn: Callable, *args: Any, **kwargs: Any) -> Any:
@@ -123,6 +168,9 @@ class AppWorldAgentLoop(AgentLoopBase):
         include_fewshot: bool = True,
         use_mock: bool = False,
         env_factory: EnvFactory | None = None,
+        rollout_log_path: str | Path | None = None,
+        rollout_log_mode: RolloutLogMode | None = None,
+        on_rollout: Callable[[dict[str, Any]], None] | None = None,
         **verl_kwargs: Any,
     ) -> None:
         if (
@@ -188,6 +236,19 @@ class AppWorldAgentLoop(AgentLoopBase):
         self._serialize_worlds = (
             env_factory is None and not use_mock and not self.remote_urls
         )
+        raw_log_path = rollout_log_path or os.getenv("ROLLOUT_LOG_PATH") or None
+        self.rollout_log_path = Path(raw_log_path) if raw_log_path else None
+        raw_log_mode = (
+            rollout_log_mode
+            or os.getenv("ROLLOUT_LOG_MODE")
+            or ("failures_only" if self.rollout_log_path else "off")
+        )
+        if raw_log_mode not in ("off", "failures_only", "all"):
+            raise ValueError(
+                "rollout_log_mode must be 'off', 'failures_only', or 'all'"
+            )
+        self.rollout_log_mode: RolloutLogMode = raw_log_mode
+        self.on_rollout = on_rollout
         if env_factory is not None:
             self.env_factory = env_factory
         elif use_mock:
@@ -353,8 +414,14 @@ class AppWorldAgentLoop(AgentLoopBase):
         remote = bool(self.remote_urls)
         completed = await _world_call(remote, env.task_completed)
         observation_truncated_turns = unclosed_think_turns = format_error_turns = 0
+        traceback_turns = 0
         hit_context_limit = budget <= 0
+        empty_generation = False
         last_observation_tokens = 0
+        collect_trace = self.on_rollout is not None or (
+            self.rollout_log_path is not None and self.rollout_log_mode != "off"
+        )
+        trace_turns: list[dict[str, Any]] = []
         turn_params = dict(sampling_params)
         requested_cap = turn_params.pop("max_tokens", None)
         max_new_tokens = turn_params.pop("max_new_tokens", None)
@@ -388,6 +455,7 @@ class AppWorldAgentLoop(AgentLoopBase):
                 raise ValueError("Generation returned more tokens than requested")
             if not generated_ids:
                 # Keep the terminal reward on the last model-generated token.
+                empty_generation = True
                 if last_observation_tokens:
                     del response_ids[-last_observation_tokens:]
                     del response_mask[-last_observation_tokens:]
@@ -428,7 +496,11 @@ class AppWorldAgentLoop(AgentLoopBase):
             leaked |= detect_summary_leakage(action_text)
             num_turns += 1
             code = ""
+            unclosed_think = False
+            format_error = False
+            had_traceback = False
             if action_text.startswith(_THINK_START) and _THINK_END not in action_text:
+                unclosed_think = True
                 unclosed_think_turns += 1
             else:
                 code = extract_python_action(action_text).code
@@ -436,20 +508,41 @@ class AppWorldAgentLoop(AgentLoopBase):
                 start_time = perf_counter()
                 observation, completed = await _world_call(remote, env.step, code)
                 action_time += perf_counter() - start_time
+                had_traceback = any(
+                    marker in observation for marker in _TRACEBACK_MARKERS
+                )
+                traceback_turns += int(had_traceback)
             else:
+                format_error = True
                 format_error_turns += 1
                 observation = (
                     "No Python action was executed. Return one fenced Python block."
                 )
 
             hit_context_limit = not completed and len(response_ids) >= budget
+            clipped = False
+            observation_ids: list[int] = []
+            if not (completed or num_turns == self.max_turns or hit_context_limit):
+                observation_ids, clipped = self._observation_ids(
+                    observation, generated_text, think_prefill
+                )
+                if len(response_ids) + len(observation_ids) >= budget:
+                    hit_context_limit = True
+                    observation_ids = []
+            if collect_trace:
+                trace_turns.append(
+                    {
+                        "turn_idx": num_turns - 1,
+                        "think": _extract_think_text(action_text),
+                        "code": code,
+                        "observation": observation,
+                        "had_traceback": had_traceback,
+                        "observation_truncated": clipped,
+                        "unclosed_think": unclosed_think,
+                        "format_error": format_error,
+                    }
+                )
             if completed or num_turns == self.max_turns or hit_context_limit:
-                break
-            observation_ids, clipped = self._observation_ids(
-                observation, generated_text, think_prefill
-            )
-            if len(response_ids) + len(observation_ids) >= budget:
-                hit_context_limit = True
                 break
             observation_truncated_turns += int(clipped)
             last_observation_tokens = len(observation_ids)
@@ -466,6 +559,61 @@ class AppWorldAgentLoop(AgentLoopBase):
             compute_score=perf_counter() - start_time,
         )
         tgc = compute_score("appworld", "", extra_info={"tgc": result.tgc})
+        if completed:
+            stop_reason = "completed"
+        elif empty_generation:
+            stop_reason = "empty_generation"
+        elif hit_context_limit:
+            stop_reason = "context_limit"
+        elif num_turns == self.max_turns:
+            stop_reason = "max_turns"
+        else:
+            stop_reason = "stopped"
+        extra_fields = {
+            "tgc": tgc,
+            "sgc": result.sgc,
+            "num_turns": num_turns,
+            "completed": result.completed,
+            "stop_reason": stop_reason,
+            "truncated": not completed
+            and (hit_context_limit or num_turns == self.max_turns),
+            "hit_max_turns": not completed and num_turns == self.max_turns,
+            "hit_context_limit": not completed and hit_context_limit,
+            "observation_truncated_turns": observation_truncated_turns,
+            "action_tokens": sum(response_mask),
+            "total_response_tokens": len(response_ids),
+            "unclosed_think_turns": unclosed_think_turns,
+            "format_error_turns": format_error_turns,
+            "traceback_turns": traceback_turns,
+            "summary_tag_leaked": leaked,
+            "task_id": env.task_id,
+            "scenario_id": result.details.get("scenario_id")
+            or scenario_id
+            or env.task_id,
+            "avg_think_chars": think_chars / num_think_blocks
+            if num_think_blocks
+            else 0.0,
+            "avg_think_tokens": think_tokens / num_think_blocks
+            if num_think_blocks
+            else 0.0,
+            "num_think_blocks": num_think_blocks,
+        }
+        if collect_trace:
+            trace_record = {
+                **extra_fields,
+                "experiment_name": getattr(env, "experiment_name", ""),
+                "eval_failures": _extract_eval_failures(result.details),
+                "turns": trace_turns,
+            }
+            if self.on_rollout is not None:
+                self.on_rollout(trace_record)
+            if (
+                self.rollout_log_path is not None
+                and self.rollout_log_mode != "off"
+                and (self.rollout_log_mode == "all" or tgc < 1.0)
+            ):
+                with _log_lock_for(self.rollout_log_path):
+                    append_jsonl(self.rollout_log_path, trace_record)
         return AgentLoopOutput(
             prompt_ids=prompt_ids,
             response_ids=response_ids,
@@ -474,31 +622,5 @@ class AppWorldAgentLoop(AgentLoopBase):
             reward_score=tgc,
             metrics=metrics,
             num_turns=num_turns,
-            extra_fields={
-                "tgc": tgc,
-                "sgc": result.sgc,
-                "num_turns": num_turns,
-                "completed": result.completed,
-                "truncated": not completed
-                and (hit_context_limit or num_turns == self.max_turns),
-                "hit_max_turns": not completed and num_turns == self.max_turns,
-                "hit_context_limit": not completed and hit_context_limit,
-                "observation_truncated_turns": observation_truncated_turns,
-                "action_tokens": sum(response_mask),
-                "total_response_tokens": len(response_ids),
-                "unclosed_think_turns": unclosed_think_turns,
-                "format_error_turns": format_error_turns,
-                "summary_tag_leaked": leaked,
-                "task_id": env.task_id,
-                "scenario_id": result.details.get("scenario_id")
-                or scenario_id
-                or env.task_id,
-                "avg_think_chars": think_chars / num_think_blocks
-                if num_think_blocks
-                else 0.0,
-                "avg_think_tokens": think_tokens / num_think_blocks
-                if num_think_blocks
-                else 0.0,
-                "num_think_blocks": num_think_blocks,
-            },
+            extra_fields=extra_fields,
         )

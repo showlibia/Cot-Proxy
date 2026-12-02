@@ -11,6 +11,7 @@ import argparse
 import asyncio
 import json
 import os
+from collections import defaultdict, deque
 from collections.abc import Sequence
 from pathlib import Path
 from typing import Any
@@ -104,13 +105,18 @@ async def _run_multi_rollout_probe(
         "top_p": args.top_p,
     }
 
-    async def _run_with_loop(loop: AppWorldAgentLoop) -> list[dict[str, Any]]:
+    async def _run_with_loop(
+        loop: AppWorldAgentLoop, trace_by_key: defaultdict[Any, deque[dict[str, Any]]]
+    ) -> list[dict[str, Any]]:
         async def _probe_one(task_id: str, rollout_idx: int) -> dict[str, Any]:
             async with semaphore:
                 try:
                     output = await loop.run(sampling_params, task_id=task_id)
                     extra = output.extra_fields
-                    return {
+                    key = (task_id, output.num_turns, float(output.reward_score or 0.0))
+                    bucket = trace_by_key.get(key)
+                    trace = bucket.popleft() if bucket else None
+                    base = {
                         "task_id": task_id,
                         "rollout_idx": rollout_idx,
                         "scenario_id": extra.get("scenario_id", task_id),
@@ -118,13 +124,31 @@ async def _run_multi_rollout_probe(
                         "sgc": float(extra.get("sgc", output.reward_score or 0.0)),
                         "num_turns": int(extra.get("num_turns", output.num_turns)),
                         "completed": bool(extra.get("completed", False)),
+                        "stop_reason": str(extra.get("stop_reason", "")),
                         "truncated": bool(extra.get("truncated", False)),
+                        "hit_max_turns": bool(extra.get("hit_max_turns", False)),
+                        "hit_context_limit": bool(
+                            extra.get("hit_context_limit", False)
+                        ),
+                        "observation_truncated_turns": int(
+                            extra.get("observation_truncated_turns", 0)
+                        ),
+                        "unclosed_think_turns": int(
+                            extra.get("unclosed_think_turns", 0)
+                        ),
+                        "format_error_turns": int(extra.get("format_error_turns", 0)),
+                        "traceback_turns": int(extra.get("traceback_turns", 0)),
                         "summary_tag_leaked": bool(
                             extra.get("summary_tag_leaked", False)
                         ),
                         "avg_think_tokens": float(extra.get("avg_think_tokens", 0.0)),
+                        "eval_failures": trace.get("eval_failures", [])
+                        if trace
+                        else [],
+                        "turns": trace.get("turns", []) if trace else [],
                         "error": None,
                     }
+                    return base
                 except Exception as exc:  # noqa: BLE001
                     return {
                         "task_id": task_id,
@@ -134,9 +158,18 @@ async def _run_multi_rollout_probe(
                         "sgc": 0.0,
                         "num_turns": 0,
                         "completed": False,
+                        "stop_reason": "error",
                         "truncated": False,
+                        "hit_max_turns": False,
+                        "hit_context_limit": False,
+                        "observation_truncated_turns": 0,
+                        "unclosed_think_turns": 0,
+                        "format_error_turns": 0,
+                        "traceback_turns": 0,
                         "summary_tag_leaked": False,
                         "avg_think_tokens": 0.0,
+                        "eval_failures": [],
+                        "turns": [],
                         "error": f"{type(exc).__name__}: {exc}",
                     }
 
@@ -146,6 +179,16 @@ async def _run_multi_rollout_probe(
             for r_idx in range(args.rollouts_per_task)
         ]
         return list(await asyncio.gather(*jobs))
+
+    trace_store: defaultdict[Any, deque[dict[str, Any]]] = defaultdict(deque)
+
+    def _capture_trace(trace: dict[str, Any]) -> None:
+        key = (
+            str(trace.get("task_id", "")),
+            int(trace.get("num_turns", 0)),
+            float(trace.get("tgc", 0.0)),
+        )
+        trace_store[key].append(trace)
 
     if args.use_mock:
         tokenizer = _MockTokenizer()
@@ -165,8 +208,9 @@ async def _run_multi_rollout_probe(
             experiment_prefix="rl_probe",
             experiment_root=args.output_dir / "sandboxes",
             use_mock=True,
+            on_rollout=_capture_trace,
         )
-        return await _run_with_loop(loop)
+        return await _run_with_loop(loop, trace_store)
 
     from transformers import AutoTokenizer
 
@@ -192,8 +236,9 @@ async def _run_multi_rollout_probe(
             remote_environment_urls=remote_urls or None,
             experiment_prefix="rl_probe",
             experiment_root=args.output_dir / "sandboxes",
+            on_rollout=_capture_trace,
         )
-        return await _run_with_loop(loop)
+        return await _run_with_loop(loop, trace_store)
 
 
 def build_parser() -> argparse.ArgumentParser:
@@ -292,7 +337,9 @@ def main(argv: Sequence[str] | None = None) -> None:
 
     args.output_dir.mkdir(parents=True, exist_ok=True)
     rollout_rows = asyncio.run(_run_multi_rollout_probe(args, candidate_ids))
-    write_jsonl(args.output_dir / "probe_rollouts.jsonl", rollout_rows)
+    write_jsonl(args.output_dir / "probe_rollouts.jsonl.gz", rollout_rows)
+    bad_cases = [row for row in rollout_rows if float(row.get("tgc", 0.0)) < 1.0]
+    write_jsonl(args.output_dir / "bad_cases.jsonl", bad_cases)
 
     filtered = filter_rl_tasks_by_probe(
         rollout_rows,

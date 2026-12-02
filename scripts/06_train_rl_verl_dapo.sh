@@ -100,6 +100,31 @@ overrides = {
     "trainer.save_freq": 10,
     "trainer.test_freq": 10,
 }
+raw_keep = os.getenv("MAX_CKPT_TO_KEEP")
+keep_ckpt = (
+    config.get("max_actor_ckpt_to_keep")
+    if raw_keep is None
+    else (None if raw_keep.strip().lower() in ("", "none", "null", "0") else int(raw_keep))
+)
+if keep_ckpt is not None:
+    overrides["trainer.max_actor_ckpt_to_keep"] = keep_ckpt
+log_root = Path(config.get("rollout_log_root", "outputs/rl")) / algorithm
+raw_rollout_dir = os.getenv("ROLLOUT_DATA_DIR")
+rollout_dir = (
+    str(log_root / "train_rollouts")
+    if raw_rollout_dir is None
+    else (None if raw_rollout_dir.strip().lower() in ("", "off", "none", "null") else raw_rollout_dir)
+)
+if rollout_dir is not None:
+    overrides["trainer.rollout_data_dir"] = rollout_dir
+raw_val_dir = os.getenv("VAL_DATA_DIR")
+val_dir = (
+    str(log_root / "val_rollouts")
+    if raw_val_dir is None
+    else (None if raw_val_dir.strip().lower() in ("", "off", "none", "null") else raw_val_dir)
+)
+if val_dir is not None:
+    overrides["trainer.validation_data_dir"] = val_dir
 if rollout["name"] == "vllm":
     # v0.7.0's async server resets its local max_model_len from HF config
     # before merging engine_kwargs into the vLLM CLI arguments.
@@ -110,6 +135,9 @@ if url_env or agent.get("remote_environment_urls"):
     overrides[f"{rollout_prefix}.agent.num_workers"] = 1
 if url_env:
     overrides["++ray_kwargs.ray_init.runtime_env.env_vars.APPWORLD_ENV_URLS"] = url_env
+for env_key in ("ROLLOUT_LOG_PATH", "ROLLOUT_LOG_MODE"):
+    if os.getenv(env_key):
+        overrides[f"++ray_kwargs.ray_init.runtime_env.env_vars.{env_key}"] = os.environ[env_key]
 use_dapo = algorithm == "dapo" or config.get("filter_groups_all_same", False)
 if use_dapo:
     overrides.update(

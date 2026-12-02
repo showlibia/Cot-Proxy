@@ -172,8 +172,16 @@ python scripts/05b_mine_rl_hard_tasks.py \
   --rl-output-parquet data/rl/appworld_stage2_rl_k8_filtered.parquet
 
 # Train Stage 2 GRPO (n=32, filter_groups_all_same=true) on the filtered Parquet.
-ALGORITHM=grpo TRAIN_PARQUET=data/rl/appworld_stage2_rl_k8_filtered.parquet \
+# Saves veRL rollout_data_dir / validation_data_dir and keeps the latest 2 FSDP checkpoints.
+ALGORITHM=grpo GEN_BATCH_SIZE=12 \
+  TRAIN_PARQUET=data/rl/appworld_stage2_rl_k8_filtered.parquet \
   NPROC_PER_NODE=8 bash scripts/06_train_rl_verl_dapo.sh
+
+# Analyze saved rollouts / bad cases after probing or evaluation and export residual 0%-pass tasks.
+python scripts/08_analyze_bad_cases.py \
+  outputs/appworld/eval/rollouts.jsonl.gz \
+  --output-report outputs/appworld/eval/bad_case_report.json \
+  --export-zero-pass-tasks outputs/appworld/eval/zero_pass_tasks.txt
 ```
 
 The RLOO port adopts Cot-Proxy's single-update schedule and binary reward. LOOP's defaults are two epochs, a fractional test-pass reward, and an absolute-advantage filter of 0.01 with worker-count rounding. Here, uniform RLOO groups contribute zero policy advantage. Setting `filter_groups_all_same: true` in a recipe enables veRL's mixed-group resampling (which routes through the mask-preserving DAPO trainer overlay). For Dr.GRPO-style training, set `norm_adv_by_std_in_grpo: false` and `loss_agg_mode: seq-mean-token-sum-norm` in the GRPO recipe. [CANOPY AppWorld launcher](https://github.com/AlibabaResearch/SignalCoverageRL/blob/efaa55b4d98b7457ff1a3dc4d2195073fda78c67/run_scripts/appworld/train/appworld_grpo_qwen3_14b_8nodes_0118.sh) · [LOOP training defaults](https://github.com/apple-aiml-research/ml-loop/blob/f14107a976e5793990329d3193df4742076c5a1d/phi_agents/rl/conf/rl/params/default.yaml)

@@ -147,17 +147,28 @@ def append_jsonl(path: str | Path, record: JsonlRecord) -> None:
 
 
 def write_jsonl(path: str | Path, records: Iterable[JsonlRecord]) -> None:
-    """Replace a JSONL file after all records have been written successfully."""
+    """Replace a JSONL (or .jsonl.gz) file after all records have been written successfully."""
     path = Path(path)
     path.parent.mkdir(parents=True, exist_ok=True)
+    is_gz = path.suffix == ".gz"
     destination = NamedTemporaryFile(
-        mode="w", dir=path.parent, encoding="utf-8", newline="\n", delete=False
+        mode="wb" if is_gz else "w",
+        dir=path.parent,
+        encoding=None if is_gz else "utf-8",
+        newline=None if is_gz else "\n",
+        delete=False,
     )
     temp_path = Path(destination.name)
     try:
-        with destination:
-            for record in records:
-                destination.write(_jsonl_line(record))
+        if is_gz:
+            with destination:
+                with gzip.GzipFile(fileobj=destination, mode="wb") as gz:
+                    for record in records:
+                        gz.write(_jsonl_line(record).encode("utf-8"))
+        else:
+            with destination:
+                for record in records:
+                    destination.write(_jsonl_line(record))
         temp_path.replace(path)
     finally:
         temp_path.unlink(missing_ok=True)

@@ -7,6 +7,7 @@ import os
 from dataclasses import replace
 from itertools import islice
 from pathlib import Path
+from urllib.parse import urlsplit
 
 import httpx
 from dotenv import load_dotenv
@@ -57,6 +58,8 @@ async def _evaluate(args):
         "task_ids": task_ids,
         "limit": args.limit_tasks,
         "experiment_root": args.output_dir / "sandboxes",
+        "output_dir": args.output_dir,
+        "save_rollouts": not args.no_save_rollouts,
     }
     if args.use_mock:
         tokenizer = MockTokenizer()
@@ -72,19 +75,31 @@ async def _evaluate(args):
 
     from transformers import AutoTokenizer
 
-    remote_url = args.remote_env_url or os.getenv("APPWORLD_ENV_URL") or None
-    if remote_url:
-        options["env_factory"] = lambda tid, exp: create_appworld_env(
-            tid, exp, remote_environment_url=remote_url
+    raw_urls = (
+        args.remote_env_urls
+        or args.remote_env_url
+        or os.getenv("APPWORLD_ENV_URLS")
+        or os.getenv("APPWORLD_ENV_URL")
+        or ""
+    )
+    remote_urls = [u.strip() for u in raw_urls.split(",") if u.strip()]
+    if len(remote_urls) > 1:
+        options["remote_environment_urls"] = remote_urls
+    elif len(remote_urls) == 1:
+        url = remote_urls[0]
+        options["env_factory"] = lambda tid, exp, _u=url: create_appworld_env(
+            tid, exp, remote_environment_url=_u
         )
 
     tokenizer = AutoTokenizer.from_pretrained(args.checkpoint)
-    async with httpx.AsyncClient(timeout=120.0) as client:
+    base_url = args.base_url or "http://localhost:8000/v1"
+    trust_env = urlsplit(base_url).hostname not in {"127.0.0.1", "localhost", "::1"}
+    async with httpx.AsyncClient(timeout=120.0, trust_env=trust_env) as client:
         generator = OpenAICompletionGenerator(
             client,
             tokenizer,
             model=args.model or args.checkpoint,
-            base_url=args.base_url or "http://localhost:8000/v1",
+            base_url=base_url,
             api_key=args.api_key
             or os.getenv("VLLM_API_KEY")
             or os.getenv("OPENAI_API_KEY"),
@@ -164,8 +179,17 @@ def main() -> None:
         help="Key under splits in --splits-json (default: val).",
     )
     parser.add_argument(
+        "--remote-env-urls",
+        help="Optional comma-separated AppWorld server URLs (or set APPWORLD_ENV_URLS).",
+    )
+    parser.add_argument(
         "--remote-env-url",
         help="Optional `appworld serve environment` HTTP URL (or set APPWORLD_ENV_URL).",
+    )
+    parser.add_argument(
+        "--no-save-rollouts",
+        action="store_true",
+        help="Disable writing rollouts.jsonl.gz and bad_cases.jsonl under --output-dir.",
     )
     parser.add_argument(
         "--base-url",
