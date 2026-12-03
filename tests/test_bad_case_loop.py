@@ -9,7 +9,15 @@ from pathlib import Path
 import pytest
 
 from cot_proxy.env.appworld_env import AppWorldEvalResult, MockAppWorldEnv
-from cot_proxy.eval import analyze_rollouts, classify_bad_case, evaluate_appworld
+from cot_proxy.eval import (
+    analyze_rollouts,
+    classify_bad_case,
+    compare_checkpoints,
+    compute_metric_dashboard,
+    detect_token_loop,
+    detect_tool_loop,
+    evaluate_appworld,
+)
 from cot_proxy.rl.appworld_agent_loop import AppWorldAgentLoop, TokenGeneration
 from cot_proxy.schemas import read_jsonl, write_jsonl
 
@@ -279,3 +287,118 @@ def test_stage2_launcher_emits_rollout_dirs_and_ckpt_retention() -> None:
     assert "trainer.max_actor_ckpt_to_keep" not in cfg_off
     assert "trainer.rollout_data_dir" not in cfg_off
     assert "trainer.validation_data_dir" not in cfg_off
+
+
+def test_loop_detectors_dashboard_and_checkpoint_diff(tmp_path: Path) -> None:
+    token_loop_turns = [
+        {
+            "turn_idx": 0,
+            "think": (
+                "The bug must be in parser config. "
+                "The bug must be in parser config. "
+                "The bug must be in parser config."
+            ),
+            "code": "print(1)",
+            "observation": "1",
+        }
+    ]
+    assert detect_token_loop(token_loop_turns)["detected"] is True
+
+    tool_loop_turns = [
+        {
+            "turn_idx": 0,
+            "think": "search gmail",
+            "code": "res = apis.gmail.search_messages(query='rent')",
+            "observation": "[]",
+        },
+        {
+            "turn_idx": 1,
+            "think": "search again",
+            "code": "res = apis.gmail.search_messages(query='rent')",
+            "observation": "[]",
+        },
+        {
+            "turn_idx": 2,
+            "think": "search once more",
+            "code": "res = apis.gmail.search_messages(query='rent', page_index=0)",
+            "observation": "[]",
+        },
+    ]
+    u_res = detect_tool_loop(tool_loop_turns)
+    assert u_res["detected"] is True
+    assert u_res["repeated_code_count"] >= 1
+    assert u_res["repeated_api_events"] >= 1
+
+    baseline = [
+        {"task_id": "t_gain", "rollout_idx": 0, "tgc": 0.0, "num_turns": 12},
+        {"task_id": "t_reg", "rollout_idx": 0, "tgc": 1.0, "num_turns": 5},
+        {"task_id": "t_bloat", "rollout_idx": 0, "tgc": 1.0, "num_turns": 4},
+    ]
+    current = [
+        {
+            "task_id": "t_gain",
+            "rollout_idx": 0,
+            "tgc": 1.0,
+            "num_turns": 6,
+            "total_response_tokens": 1200,
+        },
+        {
+            "task_id": "t_reg",
+            "rollout_idx": 0,
+            "tgc": 0.0,
+            "num_turns": 22,
+            "completed": False,
+            "turns": tool_loop_turns,
+        },
+        {
+            "task_id": "t_bloat",
+            "rollout_idx": 0,
+            "tgc": 1.0,
+            "num_turns": 22,
+            "turns": token_loop_turns,
+        },
+    ]
+
+    dash = compute_metric_dashboard(current)
+    assert dash["reward"]["inefficient_pass_count"] == 1
+    assert dash["thinking_and_loops"]["token_loop_among_passed"] == 1
+    assert dash["thinking_and_loops"]["tool_loop_rate"] == pytest.approx(
+        1 / 3, rel=1e-2
+    )
+
+    diff = compare_checkpoints(baseline, current)
+    assert [x["task_id"] for x in diff["improved_0_to_1"]] == ["t_gain"]
+    assert [x["task_id"] for x in diff["regressed_1_to_0"]] == ["t_reg"]
+    assert [x["task_id"] for x in diff["still_passing_bloated"]] == ["t_bloat"]
+
+    base_path = tmp_path / "base.jsonl.gz"
+    curr_path = tmp_path / "curr.jsonl.gz"
+    write_jsonl(base_path, baseline)
+    write_jsonl(curr_path, current)
+    out_json = tmp_path / "audit.json"
+    out_md = tmp_path / "audit_report.md"
+    out_triage = tmp_path / "triage.jsonl"
+    env = {**os.environ, "PYTHONPATH": str(Path("src").resolve())}
+    subprocess.run(
+        [
+            sys.executable,
+            "scripts/08_analyze_bad_cases.py",
+            str(curr_path),
+            "--baseline",
+            str(base_path),
+            "--output-report",
+            str(out_json),
+            "--output-markdown",
+            str(out_md),
+            "--export-triage-jsonl",
+            str(out_triage),
+        ],
+        env=env,
+        check=True,
+    )
+    md = out_md.read_text(encoding="utf-8")
+    assert "Prompt A: Hypothesis-Driven Audit" in md
+    assert "Prompt B: Open-Ended Audit" in md
+    assert "0 -> 1 gains" in md
+    triaged = list(read_jsonl(out_triage))
+    assert {"t_gain", "t_reg", "t_bloat"}.issubset({r["task_id"] for r in triaged})
