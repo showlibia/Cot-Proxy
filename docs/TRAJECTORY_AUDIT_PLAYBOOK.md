@@ -20,6 +20,19 @@
 
 ---
 
+### 在 Harbor Web UI 查看轨迹
+
+```bash
+python scripts/08_analyze_bad_cases.py outputs/stage2_rl_probe/probe_rollouts.jsonl.gz \
+  --export-harbor-dir outputs/harbor-jobs --harbor-job-name probe-triage \
+  --harbor-triage-only --triage-top-k 5
+harbor view outputs/harbor-jobs
+```
+
+打开 `probe-triage` 后按任务查看各次 rollout。省略 `--harbor-triage-only` 可导出全部输入，也可以直接传入 `ROLLOUT_LOG_PATH`、评测的 `rollouts.jsonl.gz` 或教师 `TrajectoryRecord` 文件。评测时给 `07_eval_checkpoint.py` 加 `--export-harbor-dir outputs/harbor-jobs` 即可同步导出。两条命令都会打印 `harbor_job_dir` 和 `harbor_view_command`。自定义 job 名需在该目录下唯一，省略时自动生成。
+
+`reward` 取自 TGC，SGC 单独显示。展开轨迹可以对照每轮推理、`python_exec` 代码和环境输出，Verifier 页保留失败标签和 `eval_failures` 原文。学生的输出 token 数取 `action_tokens`，包含环境反馈的 `total_response_tokens` 保存在轨迹 `extra` 中。离线数据缺少运行时间和 Harbor 任务包，导出时间用于标记 trial 完成，锁文件用 AppWorld 任务标识生成摘要。
+
 ## 二、你需要做的事情（按训练节点 Checklist）
 
 ### 节点 1：Stage 1 SFT 完成后（进 RL 之前）

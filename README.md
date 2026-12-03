@@ -228,6 +228,16 @@ python scripts/07_eval_checkpoint.py --checkpoint "$CKPT" --model cot-proxy-eval
 - `ood_kl_drift_nats_x1e3` reports initial-to-tuned forward KL over held-out response tokens in millinats per token. KL loads the two Hugging Face checkpoints locally, so leave accelerator memory available alongside the serving process.
 - `single_turn_commands.json` provides argument arrays for EvalScope and lm-eval on AIME 2025, IFEval, and MMLU-Pro. Run the exported commands with matched settings. Set `--base-url` to emit endpoint-backed commands or omit it for local model commands.
 
+### Inspect AppWorld rollouts in Harbor
+
+```bash
+python scripts/08_analyze_bad_cases.py outputs/appworld/eval_rl/rollouts.jsonl.gz \
+  --export-harbor-dir outputs/harbor-jobs --harbor-job-name eval-rl
+harbor view outputs/harbor-jobs
+```
+
+Open `eval-rl` and select a trial to inspect reasoning, Python actions, observations, and verifier feedback. The same command accepts `05b` probe files, `ROLLOUT_LOG_PATH` JSONL, and offline teacher files such as `datasets/offline/appworld_dev.jsonl.gz`. Add `--harbor-triage-only` for the audit shortlist, or add `--export-harbor-dir outputs/harbor-jobs` to `07_eval_checkpoint.py` during evaluation. Each export creates a new job. The export runs with Cot-Proxy’s dependencies. Run `harbor view` in the environment where Harbor is installed.
+
 ## Engineering guardrails
 
 - Execute only the extracted Python action in AppWorld. Strip visible chatter and keep the teacher’s API reasoning summary in its own field.

@@ -10,6 +10,7 @@ from .bad_case_analysis import (
     detect_tool_loop,
     render_audit_markdown,
 )
+from .harbor_export import export_harbor_job
 from .kl_drift import compute_holdout_kl_drift
 
 __all__ = [
@@ -22,5 +23,6 @@ __all__ = [
     "detect_token_loop",
     "detect_tool_loop",
     "evaluate_appworld",
+    "export_harbor_job",
     "render_audit_markdown",
 ]

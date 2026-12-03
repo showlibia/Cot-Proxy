@@ -18,6 +18,7 @@ from cot_proxy.eval import (
     OpenAICompletionGenerator,
     compute_holdout_kl_drift,
     evaluate_appworld,
+    export_harbor_job,
 )
 from cot_proxy.eval.appworld_eval import write_appworld_report
 from cot_proxy.eval.single_turn_hooks import (
@@ -186,7 +187,13 @@ def main() -> None:
         "--remote-env-url",
         help="Optional `appworld serve environment` HTTP URL (or set APPWORLD_ENV_URL).",
     )
-    parser.add_argument(
+    rollout_options = parser.add_mutually_exclusive_group()
+    rollout_options.add_argument(
+        "--export-harbor-dir",
+        type=Path,
+        help="Export saved rollouts into this Harbor jobs root.",
+    )
+    rollout_options.add_argument(
         "--no-save-rollouts",
         action="store_true",
         help="Disable writing rollouts.jsonl.gz and bad_cases.jsonl under --output-dir.",
@@ -242,6 +249,15 @@ def main() -> None:
         summary.metadata["ood_kl_num_samples"] = count
         write_appworld_report(summary, args.output_dir)
     result = summary.model_dump(mode="json", exclude={"per_task"})
+    if args.export_harbor_dir:
+        job = export_harbor_job(
+            read_jsonl(args.output_dir / "rollouts.jsonl.gz"),
+            args.export_harbor_dir,
+            model_name=args.checkpoint,
+        )
+        result.update(
+            harbor_job_dir=job["job_dir"], harbor_view_command=job["viewer_command"]
+        )
     if args.emit_single_turn_cmds:
         commands = _single_turn_commands(args)
         (args.output_dir / "single_turn_commands.json").write_text(

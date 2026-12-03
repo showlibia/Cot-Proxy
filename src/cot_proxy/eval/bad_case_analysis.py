@@ -50,7 +50,7 @@ def detect_token_loop(turns: Sequence[Mapping[str, Any]]) -> dict[str, Any]:
     evidence: list[str] = []
     for idx, turn in enumerate(turns):
         turn_idx = int(turn.get("turn_idx", idx))
-        text = str(turn.get("think", "") or "")
+        text = str(turn.get("think") or turn.get("reasoning_summary") or "")
         if not text:
             continue
         # Check repeated normalized sentences/clauses (>= 3 times, >= 12 chars).
@@ -109,7 +109,9 @@ def detect_tool_loop(turns: Sequence[Mapping[str, Any]]) -> dict[str, Any]:
         turn_idx = int(turn.get("turn_idx", idx))
         code = str(turn.get("code", "") or "")
         norm_code = _normalize_code(code)
-        norm_obs = _normalize_obs(str(turn.get("observation", "") or ""))
+        norm_obs = _normalize_obs(
+            str(turn.get("env_output", turn.get("observation")) or "")
+        )
         if norm_code:
             if seen_code[norm_code]:
                 repeated_code_events.append(
@@ -500,7 +502,7 @@ def select_audit_triage(
     long_or_loopy_failed: list[tuple[float, dict[str, Any]]] = []
     inefficient_passed: list[tuple[float, dict[str, Any]]] = []
 
-    def _summarize(r: Mapping[str, Any], reason: str) -> dict[str, Any]:
+    def _summarize(r: Mapping[str, Any], index: int, reason: str) -> dict[str, Any]:
         turns = r.get("turns") or ()
         t_loop = (
             detect_token_loop(turns) if turns else {"detected": False, "evidence": []}
@@ -516,13 +518,14 @@ def select_audit_triage(
             "total_response_tokens": int(r.get("total_response_tokens", 0)),
             "stop_reason": str(r.get("stop_reason", "")),
             "reason": reason,
+            "record_index": index,
             "failure_tags": classify_bad_case(r),
             "loop_evidence": (t_loop["evidence"] + u_loop["evidence"])[:4],
             "eval_failures": list(r.get("eval_failures") or ())[:5],
             "timeline_preview": _compact_timeline(r),
         }
 
-    for r in records:
+    for index, r in enumerate(records):
         passed = float(r.get("tgc", 0.0)) >= 1.0
         turns = r.get("turns") or ()
         t_loop = detect_token_loop(turns)["detected"] if turns else False
@@ -535,13 +538,17 @@ def select_audit_triage(
             or int(r.get("unclosed_think_turns", 0)) > 0
         ):
             severity = 3 if r.get("error") else 2 if r.get("hit_context_limit") else 1
-            error_items.append((severity, _summarize(r, "error_or_budget_exhausted")))
+            error_items.append(
+                (severity, _summarize(r, index, "error_or_budget_exhausted"))
+            )
         if not passed and (t_loop or u_loop or num_turns >= 20):
             score = num_turns + (20 if u_loop else 0) + (20 if t_loop else 0)
-            long_or_loopy_failed.append((score, _summarize(r, "long_or_loopy_failure")))
+            long_or_loopy_failed.append(
+                (score, _summarize(r, index, "long_or_loopy_failure"))
+            )
         if passed and (t_loop or u_loop or num_turns >= 20):
             score = num_turns + (20 if u_loop else 0) + (20 if t_loop else 0)
-            inefficient_passed.append((score, _summarize(r, "inefficient_pass")))
+            inefficient_passed.append((score, _summarize(r, index, "inefficient_pass")))
 
     triage: dict[str, list[dict[str, Any]]] = {
         "priority_errors": [

@@ -5,7 +5,7 @@ import json
 from collections.abc import Sequence
 from pathlib import Path
 
-from cot_proxy.eval.bad_case_analysis import analyze_rollouts, render_audit_markdown
+from cot_proxy.eval import analyze_rollouts, export_harbor_job, render_audit_markdown
 from cot_proxy.schemas import read_jsonl, write_jsonl
 
 
@@ -15,7 +15,7 @@ def build_parser() -> argparse.ArgumentParser:
         "inputs",
         nargs="+",
         type=Path,
-        help="One or more rollout JSONL or .jsonl.gz files (from 05b, 07, or ROLLOUT_LOG_PATH).",
+        help="Rollout or offline teacher JSONL files (.jsonl or .jsonl.gz).",
     )
     parser.add_argument(
         "--baseline",
@@ -55,12 +55,29 @@ def build_parser() -> argparse.ArgumentParser:
         type=Path,
         help="Optional output .jsonl or .jsonl.gz file containing passing (tgc == 1.0) rollouts for RFT.",
     )
+    parser.add_argument(
+        "--export-harbor-dir",
+        type=Path,
+        help="Write a job under this Harbor jobs root.",
+    )
+    parser.add_argument(
+        "--harbor-job-name", help="Name for the exported job (default: timestamped)."
+    )
+    parser.add_argument(
+        "--harbor-triage-only",
+        action="store_true",
+        help="Export just the priority trajectories.",
+    )
     return parser
 
 
 def main(argv: Sequence[str] | None = None) -> None:
     parser = build_parser()
     args = parser.parse_args(argv)
+    if (args.harbor_triage_only or args.harbor_job_name) and not args.export_harbor_dir:
+        parser.error(
+            "--harbor-triage-only and --harbor-job-name require --export-harbor-dir"
+        )
     records = [row for path in args.inputs for row in read_jsonl(path)]
     baseline_records = (
         [row for path in args.baseline for row in read_jsonl(path)]
@@ -78,21 +95,22 @@ def main(argv: Sequence[str] | None = None) -> None:
         json.dumps(report, indent=2, ensure_ascii=False) + "\n", encoding="utf-8"
     )
 
-    if args.export_triage_jsonl:
-        triage_ids: set[tuple[str, object]] = set()
+    selected_traces = records
+    if args.export_triage_jsonl or args.harbor_triage_only:
+        indices: set[int] = set()
         triage_task_ids: set[str] = set()
         for items in report["triage"].values():
             for item in items:
-                if "rollout_idx" in item:
-                    triage_ids.add((str(item["task_id"]), item.get("rollout_idx")))
+                if "record_index" in item:
+                    indices.add(item["record_index"])
                 else:
                     triage_task_ids.add(str(item["task_id"]))
         selected_traces = [
             row
-            for row in records
-            if (str(row.get("task_id", "")), row.get("rollout_idx")) in triage_ids
-            or str(row.get("task_id", "")) in triage_task_ids
+            for index, row in enumerate(records)
+            if index in indices or str(row.get("task_id", "")) in triage_task_ids
         ]
+    if args.export_triage_jsonl:
         write_jsonl(args.export_triage_jsonl, selected_traces)
 
     md_path = args.output_markdown or args.output_report.with_name("audit_report.md")
@@ -124,6 +142,15 @@ def main(argv: Sequence[str] | None = None) -> None:
         if k not in {"per_task", "failed_rollouts", "triage"}
     }
     summary["audit_markdown"] = str(md_path)
+    if args.export_harbor_dir:
+        job = export_harbor_job(
+            selected_traces if args.harbor_triage_only else records,
+            args.export_harbor_dir,
+            args.harbor_job_name,
+        )
+        summary.update(
+            harbor_job_dir=job["job_dir"], harbor_view_command=job["viewer_command"]
+        )
     print(json.dumps(summary, indent=2, ensure_ascii=False))
 
 
