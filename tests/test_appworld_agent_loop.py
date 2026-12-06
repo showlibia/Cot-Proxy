@@ -443,7 +443,7 @@ def _bash():
     [
         ("dapo", 8, 0.2, 0.28, 0.001, "token-mean", True),
         ("canopy", 32, 0.2, 0.2, 0.0001, "token-mean", False),
-        ("grpo", 32, 0.2, 0.2, 0.001, "token-mean", True),
+        ("grpo", 16, 0.2, 0.2, 0.001, "token-mean", True),
         ("rloo", 6, 1 - 1 / 1.1, 0.1, 0.0, "seq-mean-token-mean", False),
     ],
 )
@@ -492,7 +492,7 @@ def test_stage2_launcher_env_overrides_n_rollouts_and_filter_groups():
         **os.environ,
         "PYTHON_BIN": Path(sys.executable).as_posix(),
         "ALGORITHM": "grpo",
-        "N_ROLLOUTS": "16",
+        "N_ROLLOUTS": "24",
         "FILTER_GROUPS": "false",
     }
     output = subprocess.check_output(
@@ -504,7 +504,7 @@ def test_stage2_launcher_env_overrides_n_rollouts_and_filter_groups():
         k: json.loads(v)
         for k, v in (line.split("=", 1) for line in output.splitlines())
     }
-    assert cfg["actor_rollout_ref.rollout.n"] == 16
+    assert cfg["actor_rollout_ref.rollout.n"] == 24
     assert "algorithm.filter_groups.enable" not in cfg
 
 

@@ -157,10 +157,10 @@ Use `APPWORLD_BIN` to specify the executable directly. The trainer accepts `remo
 |---|---|---|---|---|
 | `dapo` | Normalized GRPO, 8, resample identical-TGC groups | 0.2 / 0.28 | Token mean | 0.001 |
 | `canopy` | Normalized GRPO, 32 | 0.2 / 0.2 | Token mean | 0.0001 |
-| `grpo` | Normalized GRPO, 32, resample identical-TGC groups | 0.2 / 0.2 | Token mean | 0.001 |
+| `grpo` | Normalized GRPO, 16, resample identical-TGC groups | 0.2 / 0.2 | Token mean | 0.001 |
 | `rloo` | Leave-one-out baseline, 6 | 1 − 1/1.1 / 0.1 | Mean of per-trajectory token means | 0 |
 
-All four use binary terminal TGC, zero entropy bonus, and one PPO epoch with a full training minibatch by default. Nonzero KL uses `low_var_kl`. Pass `N_ROLLOUTS` or `FILTER_GROUPS=true|false` to override group size or mixed-group resampling from the shell. Before Stage 2 RL, screen all training candidate tasks (`sft,rl_unseen`, keeping `val` held out) with `k=8` rollouts and drop `100%`-solved tasks so `n=32` rollouts focus on unsaturated tasks:
+All four use binary terminal TGC, zero entropy bonus, and one PPO epoch with a full training minibatch by default. Nonzero KL uses `low_var_kl`. Pass `N_ROLLOUTS` or `FILTER_GROUPS=true|false` to override group size or mixed-group resampling from the shell. Before Stage 2 RL, screen all training candidate tasks (`sft,rl_unseen`, keeping `val` held out) with `k=8` rollouts and drop `100%`-solved tasks so `n=16` rollouts focus on unsaturated tasks:
 
 ```bash
 # Screen all 132 training candidate tasks (k=8), drop 100%-solved tasks.
@@ -171,7 +171,7 @@ python scripts/05b_mine_rl_hard_tasks.py \
   --rollouts-per-task 8 \
   --rl-output-parquet data/rl/appworld_stage2_rl_k8_filtered.parquet
 
-# Train Stage 2 GRPO (n=32, filter_groups_all_same=true) on the filtered Parquet.
+# Train Stage 2 GRPO (n=16, filter_groups_all_same=true) on the filtered Parquet.
 # Saves veRL rollout_data_dir / validation_data_dir and keeps the latest 2 FSDP checkpoints.
 ALGORITHM=grpo GEN_BATCH_SIZE=12 \
   TRAIN_PARQUET=data/rl/appworld_stage2_rl_k8_filtered.parquet \

@@ -49,7 +49,7 @@ harbor view outputs/harbor-jobs
    - `format_error_rollout_rate` 和 `unclosed_think_rate` 处于低位（否则先调 SFT / OOD Replay 配比，不要带病进 RL）；
    - 记录 `num_dropped_saturated` 与剩余题池数量（作为 Stage 2 RL 的基线）。
 
-### 节点 2：Stage 2 RL 训练中（每 20–30 step，**上涨、平台、下降都要看**）
+### 节点 2：Stage 2 RL 训练中（每 10 step / 约 1 epoch，与 `save_freq=10`、`test_freq=10` 对齐；**上涨、平台、下降都要看**）
 - **不要只在 reward 不涨时才看轨迹**；reward 上涨时也要看是不是靠“多翻 20 轮硬凑”涨上去的。
 - 把最新 `val` 评测的 `rollouts.jsonl.gz` 与 SFT 基线做跨 checkpoint diff：
   ```bash
@@ -73,7 +73,7 @@ harbor view outputs/harbor-jobs
 | `tool_loop_rate` 上升、成功轨迹轮数膨胀 | **Policy / Prompt / RL** | 核查是否 reward-only 强化了冗长探索；考虑调小 `max_turns` / 加强 KL 锚定 / 对比 `0 -> 1` 轨迹效率 |
 | `token_loop_rate` 或 `unclosed_think` 上升 | **Training / Decoding** | 检查训练熵与 KL 曲线、调大 `kl_loss_coef` 或检查单轮 `4096` 上限是否截断长思考 |
 | `1 -> 0` 退化题增多 | **Policy Drift** | 提前早停取更早 checkpoint，或适当提高 `kl_loss_coef`、减小学习率 |
-| 训练集残余 `0%` 题（`n=32` 始终无正样本） | **Data / Capability** | 用 `--export-zero-pass-tasks` 导出题单（仅限训练集，**严禁碰 `val`/`test`**）→ 教师补采 / 轻量 SFT（带 Replay）→ 下一轮 RL |
+| 训练集残余 `0%` 题（`n=16` 始终无正样本） | **Data / Capability** | 用 `--export-zero-pass-tasks` 导出题单（仅限训练集，**严禁碰 `val`/`test`**）→ 教师补采 / 轻量 SFT（带 Replay）→ 下一轮 RL（或针对残余难题临时设 `N_ROLLOUTS=32`） |
 
 **每次改完配置/数据后，必须在同一 `val` 分布下重跑 `07_eval_checkpoint.py` + `08_analyze_bad_cases.py --baseline`，同时核对两件事**：
 1. 原来的异常率（如 `tool_loop_rate`、`context_limit_rate`）是否真的下降；
