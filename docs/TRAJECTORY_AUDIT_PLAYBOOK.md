@@ -33,6 +33,19 @@ harbor view outputs/harbor-jobs
 
 `reward` 取自 TGC，SGC 单独显示。展开轨迹可以对照每轮推理、`python_exec` 代码和环境输出，Verifier 页保留失败标签和 `eval_failures` 原文。学生的输出 token 数取 `action_tokens`，包含环境反馈的 `total_response_tokens` 保存在轨迹 `extra` 中。离线数据缺少运行时间和 Harbor 任务包，导出时间用于标记 trial 完成，锁文件用 AppWorld 任务标识生成摘要。
 
+### 实时训练监控（SwanLab 与本地日志）
+
+用 SwanLab 曲线负责**实时发现异常时机**，再配合 `08_analyze_bad_cases.py` 与 Harbor 定位具体轨迹根因：
+
+- **Stage 1 SFT**：默认启用 `logger: [console, jsonl, swanlab]`（`project_name: cot-proxy-appworld`）。Rank-0 每步将 `train/loss`、`train/teacher_ce`、`train/replay_kl`、`train/grad_norm`、`train/lr`、`train/step_time_s`、`train/step_skipped` 写入 `<checkpoint_dir>/metrics.jsonl` 并同步上报 SwanLab；未安装 `swanlab` 时自动告警降级（设 `SWANLAB_REQUIRED=1` 可改为硬失败）。可用 `SFT_LOGGER`、`PROJECT_NAME` / `SWANLAB_PROJ_NAME`、`EXPERIMENT_NAME`、`SWANLAB_MODE` 覆盖。
+- **Stage 2 RL**：`configs/rl_appworld_dapo.yaml` 默认配置 `trainer.logger=["console", "swanlab"]`（`project_name: cot-proxy-appworld`，`experiment_name` 默认取 `ALGORITHM`）。支持通过 `SWANLAB_MODE=cloud|local|offline|disabled` 切换在线/本地/离线/关闭模式，通过 `RL_LOGGER`（逗号分隔，支持 `console,swanlab,wandb,tensorboard,mlflow,file`）切换后端，通过 `PROJECT_NAME` / `SWANLAB_PROJ_NAME`、`EXPERIMENT_NAME` 指定实验名；`SWANLAB_*` 与 `WANDB_*` 环境变量会自动透传至 Ray `runtime_env.env_vars`。
+
+```bash
+# 例：本地 SwanLab 模式启动 Stage 2 GRPO；或用 RL_LOGGER=console 仅控制台输出
+SWANLAB_MODE=local EXPERIMENT_NAME=grpo-k8 \
+  ALGORITHM=grpo NPROC_PER_NODE=8 bash scripts/06_train_rl_verl_dapo.sh
+```
+
 ## 二、你需要做的事情（按训练节点 Checklist）
 
 ### 节点 1：Stage 1 SFT 完成后（进 RL 之前）

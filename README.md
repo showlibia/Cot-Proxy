@@ -238,6 +238,23 @@ harbor view outputs/harbor-jobs
 
 Open `eval-rl` and select a trial to inspect reasoning, Python actions, observations, and verifier feedback. The same command accepts `05b` probe files, `ROLLOUT_LOG_PATH` JSONL, and offline teacher files such as `datasets/offline/appworld_dev.jsonl.gz`. Add `--harbor-triage-only` for the audit shortlist, or add `--export-harbor-dir outputs/harbor-jobs` to `07_eval_checkpoint.py` during evaluation. Each export creates a new job. The export runs with Cot-Proxy’s dependencies. Run `harbor view` in the environment where Harbor is installed.
 
+### Experiment monitoring (SwanLab & local logs)
+
+Both training stages default to SwanLab monitoring under `project_name: cot-proxy-appworld`:
+
+- **Stage 1 SFT (`configs/sft_*.yaml`)**: Logs rank-0 step metrics (`train/loss`, `train/teacher_ce`, `train/replay_kl`, `train/grad_norm`, `train/lr`, `train/epoch`, `train/step_time_s`, `train/step_skipped`) to `<checkpoint_dir>/metrics.jsonl` and SwanLab (`logger: [console, jsonl, swanlab]`). If `swanlab` is not installed, SFT warns and continues with the remaining backends unless `SWANLAB_REQUIRED=1`. Override via `SFT_LOGGER`, `PROJECT_NAME` / `SWANLAB_PROJ_NAME`, `EXPERIMENT_NAME`, and `SWANLAB_MODE`.
+- **Stage 2 RL (`configs/rl_appworld_dapo.yaml`)**: Emits `trainer.logger=["console", "swanlab"]` (experiment name defaults to `ALGORITHM`). Override backends with `RL_LOGGER` (comma-separated subset of `console,swanlab,wandb,tensorboard,mlflow,file`) and run identity with `PROJECT_NAME` / `SWANLAB_PROJ_NAME` and `EXPERIMENT_NAME`. `SWANLAB_API_KEY`, `SWANLAB_MODE`, `SWANLAB_LOG_DIR`, `SWANLAB_PROJ_NAME`, `WANDB_API_KEY`, and `WANDB_MODE` are forwarded into Ray `runtime_env.env_vars` when set.
+
+```bash
+python -m pip install swanlab
+# SWANLAB_MODE supports: cloud | local | offline | disabled
+SWANLAB_MODE=local EXPERIMENT_NAME=grpo-run1 \
+  ALGORITHM=grpo NPROC_PER_NODE=8 bash scripts/06_train_rl_verl_dapo.sh
+
+# Switch or disable Stage 2 remote trackers (e.g. console-only or TensorBoard)
+RL_LOGGER=console,tensorboard ALGORITHM=grpo bash scripts/06_train_rl_verl_dapo.sh
+```
+
 ## Engineering guardrails
 
 - Execute only the extracted Python action in AppWorld. Strip visible chatter and keep the teacher’s API reasoning summary in its own field.

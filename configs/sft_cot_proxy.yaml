@@ -20,6 +20,9 @@ raw_replay_jsonl_path: data/replay/train.jsonl
 teacher_jsonl_path: data/formatted/cot_proxy/teacher.jsonl
 replay_jsonl_path: data/formatted/cot_proxy/replay.jsonl
 checkpoint_root: checkpoints/sft
+logger: [console, jsonl, swanlab]
+project_name: cot-proxy-appworld
+experiment_name: sft-cot-proxy
 
 micro_batch_size_per_gpu: 1
 enable_gradient_checkpointing: true

@@ -438,6 +438,25 @@ def _bash():
     return "bash"
 
 
+def _clean_stage2_env(**overrides):
+    env = dict(os.environ)
+    for key in (
+        "RL_LOGGER",
+        "PROJECT_NAME",
+        "EXPERIMENT_NAME",
+        "SWANLAB_API_KEY",
+        "SWANLAB_MODE",
+        "SWANLAB_LOG_DIR",
+        "SWANLAB_PROJ_NAME",
+        "WANDB_API_KEY",
+        "WANDB_MODE",
+    ):
+        env.pop(key, None)
+    env["PYTHON_BIN"] = Path(sys.executable).as_posix()
+    env.update(overrides)
+    return env
+
+
 @pytest.mark.parametrize(
     "algorithm,n,low,high,kl,agg,filter_groups",
     [
@@ -448,15 +467,13 @@ def _bash():
     ],
 )
 def test_stage2_launcher_overrides(algorithm, n, low, high, kl, agg, filter_groups):
-    env = {
-        **os.environ,
-        "PYTHON_BIN": Path(sys.executable).as_posix(),
-        "ALGORITHM": algorithm,
-        "CONFIG_PATH": "configs/rl_appworld_dapo.yaml",
-        "TRAIN_BATCH_SIZE": "12",
-        "MAX_PROMPT_LENGTH": "1500",
-        "APPWORLD_ENV_URLS": "http://localhost:9000,http://localhost:9001",
-    }
+    env = _clean_stage2_env(
+        ALGORITHM=algorithm,
+        CONFIG_PATH="configs/rl_appworld_dapo.yaml",
+        TRAIN_BATCH_SIZE="12",
+        MAX_PROMPT_LENGTH="1500",
+        APPWORLD_ENV_URLS="http://localhost:9000,http://localhost:9001",
+    )
     output = subprocess.check_output(
         [_bash(), "scripts/06_train_rl_verl_dapo.sh", "--print-overrides"],
         env=env,
@@ -485,16 +502,18 @@ def test_stage2_launcher_overrides(algorithm, n, low, high, kl, agg, filter_grou
     assert cfg[actor + "loss_agg_mode"] == agg
     assert cfg["algorithm.norm_adv_by_std_in_grpo"] == (algorithm != "rloo")
     assert cfg.get("algorithm.filter_groups.enable", False) is filter_groups
+    assert cfg["trainer.logger"] == ["console", "swanlab"]
+    assert cfg["trainer.project_name"] == "cot-proxy-appworld"
+    assert cfg["trainer.experiment_name"] == algorithm
+    assert "++ray_kwargs.ray_init.runtime_env.env_vars.SWANLAB_API_KEY" not in cfg
 
 
 def test_stage2_launcher_env_overrides_n_rollouts_and_filter_groups():
-    env = {
-        **os.environ,
-        "PYTHON_BIN": Path(sys.executable).as_posix(),
-        "ALGORITHM": "grpo",
-        "N_ROLLOUTS": "24",
-        "FILTER_GROUPS": "false",
-    }
+    env = _clean_stage2_env(
+        ALGORITHM="grpo",
+        N_ROLLOUTS="24",
+        FILTER_GROUPS="false",
+    )
     output = subprocess.check_output(
         [_bash(), "scripts/06_train_rl_verl_dapo.sh", "--print-overrides"],
         env=env,
@@ -506,6 +525,71 @@ def test_stage2_launcher_env_overrides_n_rollouts_and_filter_groups():
     }
     assert cfg["actor_rollout_ref.rollout.n"] == 24
     assert "algorithm.filter_groups.enable" not in cfg
+
+
+def test_stage2_launcher_logger_and_tracking_env_overrides():
+    env = _clean_stage2_env(
+        ALGORITHM="grpo",
+        RL_LOGGER="console,tensorboard",
+        PROJECT_NAME="custom-proj",
+        EXPERIMENT_NAME="grpo-exp-1",
+        SWANLAB_MODE="local",
+        SWANLAB_API_KEY="test-swanlab-key",
+        SWANLAB_LOG_DIR="outputs/swanlog",
+        SWANLAB_PROJ_NAME="fallback-proj",
+        WANDB_MODE="offline",
+        WANDB_API_KEY="test-wandb-key",
+    )
+    output = subprocess.check_output(
+        [_bash(), "scripts/06_train_rl_verl_dapo.sh", "--print-overrides"],
+        env=env,
+        text=True,
+    )
+    cfg = {
+        k: json.loads(v)
+        for k, v in (line.split("=", 1) for line in output.splitlines())
+    }
+    ray_env = "++ray_kwargs.ray_init.runtime_env.env_vars."
+    assert cfg["trainer.logger"] == ["console", "tensorboard"]
+    assert cfg["trainer.project_name"] == "custom-proj"
+    assert cfg["trainer.experiment_name"] == "grpo-exp-1"
+    assert cfg[ray_env + "SWANLAB_MODE"] == "local"
+    assert cfg[ray_env + "SWANLAB_API_KEY"] == "test-swanlab-key"
+    assert cfg[ray_env + "SWANLAB_LOG_DIR"] == "outputs/swanlog"
+    assert cfg[ray_env + "SWANLAB_PROJ_NAME"] == "fallback-proj"
+    assert cfg[ray_env + "WANDB_MODE"] == "offline"
+    assert cfg[ray_env + "WANDB_API_KEY"] == "test-wandb-key"
+
+    fallback_env = _clean_stage2_env(
+        ALGORITHM="dapo",
+        SWANLAB_PROJ_NAME="swanlab-only-proj",
+    )
+    fallback_out = subprocess.check_output(
+        [_bash(), "scripts/06_train_rl_verl_dapo.sh", "--print-overrides"],
+        env=fallback_env,
+        text=True,
+    )
+    fallback_cfg = {
+        k: json.loads(v)
+        for k, v in (line.split("=", 1) for line in fallback_out.splitlines())
+    }
+    assert fallback_cfg["trainer.project_name"] == "swanlab-only-proj"
+    assert fallback_cfg[ray_env + "SWANLAB_PROJ_NAME"] == "swanlab-only-proj"
+    assert ray_env + "SWANLAB_API_KEY" not in fallback_cfg
+
+
+@pytest.mark.parametrize("bad_logger", ["console,unknown", "bogus", ""])
+def test_stage2_launcher_rejects_invalid_rl_logger(bad_logger):
+    env = _clean_stage2_env(ALGORITHM="dapo", RL_LOGGER=bad_logger)
+    result = subprocess.run(
+        [_bash(), "scripts/06_train_rl_verl_dapo.sh", "--print-overrides"],
+        env=env,
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    assert result.returncode != 0
+    assert "RL_LOGGER" in result.stderr
 
 
 @pytest.mark.parametrize(

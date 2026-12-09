@@ -6,15 +6,16 @@ Both data paths must contain formatted samples.
 
 import argparse
 import os
+import time
 from collections.abc import Iterator, Mapping
 from contextlib import nullcontext
-from math import ceil
+from math import ceil, isfinite
 from pathlib import Path
 from typing import Literal
 
 import torch
 import torch.distributed as dist
-from pydantic import BaseModel, Field
+from pydantic import BaseModel, Field, field_validator
 from torch import Tensor, nn
 from torch.utils.data import ConcatDataset, Sampler
 
@@ -30,6 +31,11 @@ from .mixed_dataset import (
     CoTProxyDataCollator,
     MixedRatioBatchSampler,
     MixedReplayDataset,
+)
+from .tracking import (
+    build_sft_tracker,
+    parse_logger_backends,
+    resolve_tracking_options,
 )
 
 _VERL_IMPORT_ERROR = None
@@ -72,10 +78,39 @@ class CoTProxySFTConfig(BaseModel):
     teacher_jsonl_path: Path = Path("data/teacher/appworld_train.jsonl")
     replay_jsonl_path: Path = Path("data/replay/train.jsonl")
     checkpoint_root: Path = Path("checkpoints/sft")
+    logger: list[str] = Field(default_factory=lambda: ["console", "jsonl", "swanlab"])
+    project_name: str = "cot-proxy-appworld"
+    experiment_name: str | None = None
+    swanlab_mode: str | None = None
     micro_batch_size_per_gpu: int = Field(default=1, gt=0)
     enable_gradient_checkpointing: bool = True
     use_remove_padding: bool = True
     fsdp: FSDPConfig = Field(default_factory=FSDPConfig)
+
+    @field_validator("logger")
+    @classmethod
+    def _validate_logger(cls, value: list[str]) -> list[str]:
+        return parse_logger_backends(value)
+
+    def with_env_overrides(
+        self, env: Mapping[str, str] | None = None
+    ) -> "CoTProxySFTConfig":
+        options = resolve_tracking_options(
+            logger=self.logger,
+            project_name=self.project_name,
+            experiment_name=self.experiment_name,
+            swanlab_mode=self.swanlab_mode,
+            format_mode=self.format_mode,
+            env=env,
+        )
+        return self.model_copy(
+            update={
+                "logger": options.backends,
+                "project_name": options.project_name,
+                "experiment_name": options.experiment_name,
+                "swanlab_mode": options.swanlab_mode,
+            }
+        )
 
     @classmethod
     def from_yaml(cls, path: str | Path) -> "CoTProxySFTConfig":
@@ -362,6 +397,13 @@ class CoTProxyFSDPSFTTrainer(FSDPSFTTrainer):
                     metrics=loss_sum,
                 )
 
+        current_lr = (
+            float(self.optimizer.param_groups[0]["lr"])
+            if self.optimizer.param_groups
+            else 0.0
+        )
+        grad_norm_value = 0.0
+        step_skipped = 1
         if active_steps:
             if config.fsdp.strategy == "fsdp":
                 grad_norm = self.fsdp_model.clip_grad_norm_(config.max_grad_norm)
@@ -371,15 +413,28 @@ class CoTProxyFSDPSFTTrainer(FSDPSFTTrainer):
                 grad_norm = fsdp2_clip_grad_norm_(
                     self.fsdp_model.parameters(), config.max_grad_norm
                 )
-            if torch.isfinite(grad_norm):
+            grad_norm_value = (
+                float(grad_norm.item())
+                if isinstance(grad_norm, Tensor)
+                else float(grad_norm)
+            )
+            if isfinite(grad_norm_value):
                 self._optimizer_step()
+                step_skipped = 0
             else:
                 self.optimizer.zero_grad(set_to_none=True)
+                step_skipped = 1
             self.lr_scheduler.step()
         dist.all_reduce(loss_sum)
-        return dict(
-            zip(("loss", "teacher_ce", "replay_kl"), loss_sum.tolist(), strict=True)
-        )
+        loss, teacher_ce, replay_kl = loss_sum.tolist()
+        return {
+            "loss": float(loss),
+            "teacher_ce": float(teacher_ce),
+            "replay_kl": float(replay_kl),
+            "grad_norm": grad_norm_value,
+            "lr": current_lr,
+            "step_skipped": step_skipped,
+        }
 
     def _optimizer_step(self):
         settings = self.config.cot_proxy.fsdp
@@ -409,38 +464,67 @@ class CoTProxyFSDPSFTTrainer(FSDPSFTTrainer):
         rank = dist.get_rank()
         config = self.config.cot_proxy
         start_epoch = self.resume_global_step // self.steps_per_epoch
-        for epoch in range(start_epoch, config.epochs):
-            self.train_sampler.set_epoch(epoch)
-            progress = tqdm(
-                self.train_dataloader,
-                desc=f"Epoch {epoch + 1}/{config.epochs}",
-                disable=rank != 0,
-            )
-            for batch in progress:
-                metrics = self.training_step(batch)
-                if rank == 0:
-                    progress.set_postfix(metrics)
-            self.save_checkpoint(step=(epoch + 1) * self.steps_per_epoch)
-
-        adapter_path = Path(self.config.trainer.default_local_dir) / "adapter"
-        adapter_state = get_model_state_dict(
-            self.fsdp_model,
-            options=StateDictOptions(
-                full_state_dict=True, cpu_offload=True, ignore_frozen_params=True
-            ),
+        global_step = int(self.resume_global_step)
+        checkpoint_dir = Path(self.config.trainer.default_local_dir)
+        tracker = (
+            build_sft_tracker(config, checkpoint_dir=checkpoint_dir)
+            if rank == 0
+            else None
         )
-        if rank == 0:
-            self.model.save_pretrained(
-                adapter_path, state_dict=adapter_state, save_embedding_layers=False
+        try:
+            for epoch in range(start_epoch, config.epochs):
+                self.train_sampler.set_epoch(epoch)
+                progress = tqdm(
+                    self.train_dataloader,
+                    desc=f"Epoch {epoch + 1}/{config.epochs}",
+                    disable=rank != 0,
+                )
+                for step_in_epoch, batch in enumerate(progress, start=1):
+                    step_start = time.perf_counter()
+                    metrics = self.training_step(batch)
+                    step_time_s = time.perf_counter() - step_start
+                    global_step += 1
+                    if rank == 0:
+                        progress.set_postfix(metrics)
+                        if tracker is not None:
+                            tracker.log(
+                                {
+                                    "train/loss": metrics["loss"],
+                                    "train/teacher_ce": metrics["teacher_ce"],
+                                    "train/replay_kl": metrics["replay_kl"],
+                                    "train/grad_norm": metrics["grad_norm"],
+                                    "train/lr": metrics["lr"],
+                                    "train/epoch": epoch
+                                    + step_in_epoch / max(self.steps_per_epoch, 1),
+                                    "train/step_time_s": step_time_s,
+                                    "train/step_skipped": metrics["step_skipped"],
+                                },
+                                step=global_step,
+                            )
+                self.save_checkpoint(step=(epoch + 1) * self.steps_per_epoch)
+
+            adapter_path = checkpoint_dir / "adapter"
+            adapter_state = get_model_state_dict(
+                self.fsdp_model,
+                options=StateDictOptions(
+                    full_state_dict=True, cpu_offload=True, ignore_frozen_params=True
+                ),
             )
-            self.tokenizer.save_pretrained(adapter_path)
-        dist.barrier()
-        return adapter_path
+            if rank == 0:
+                self.model.save_pretrained(
+                    adapter_path, state_dict=adapter_state, save_embedding_layers=False
+                )
+                self.tokenizer.save_pretrained(adapter_path)
+            dist.barrier()
+            return adapter_path
+        finally:
+            if tracker is not None:
+                tracker.finish()
 
 
 def run_sft_training(config_path: str | Path) -> Path:
     """Train with torchrun and return the exported PEFT adapter directory."""
-    config = CoTProxySFTConfig.from_yaml(config_path)
+    config = CoTProxySFTConfig.from_yaml(config_path).with_env_overrides()
     if _VERL_IMPORT_ERROR is not None:
         raise RuntimeError(
             "CoT-Proxy training requires veRL with verl.trainer.fsdp_sft_trainer "

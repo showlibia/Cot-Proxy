@@ -2,7 +2,7 @@
 # Stage 2 full-parameter AppWorld RL. Run from the checkout on a Linux CUDA node.
 # ALGORITHM=dapo VERL_ROOT=/path/to/verl NPROC_PER_NODE=8 bash scripts/06_train_rl_verl_dapo.sh
 # ALGORITHM=grpo bash scripts/06_train_rl_verl_dapo.sh trainer.total_training_steps=2
-# CONFIG_PATH, MODEL_PATH, TRAIN_PARQUET and VAL_PARQUET override the defaults.
+# CONFIG_PATH, MODEL_PATH, TRAIN_PARQUET, VAL_PARQUET, RL_LOGGER, PROJECT_NAME and EXPERIMENT_NAME override defaults.
 # Additional arguments are passed to Hydra.
 set -euo pipefail
 
@@ -45,6 +45,34 @@ clip_low = config["clip_ratio_low"]
 clip_high = config["clip_ratio_high"]
 if config["n_rollouts_per_task"] < 2:
     raise SystemExit("Group advantages require at least two rollouts per task.")
+supported_loggers = ("console", "swanlab", "wandb", "tensorboard", "mlflow", "file")
+raw_logger = os.getenv("RL_LOGGER")
+if raw_logger is not None:
+    loggers = [item.strip().lower() for item in raw_logger.split(",") if item.strip()]
+else:
+    cfg_logger = config.get("logger", ["console", "swanlab"])
+    if isinstance(cfg_logger, str):
+        loggers = [item.strip().lower() for item in cfg_logger.split(",") if item.strip()]
+    else:
+        loggers = [str(item).strip().lower() for item in cfg_logger if str(item).strip()]
+if not loggers:
+    raise SystemExit(
+        f"RL_LOGGER must specify at least one backend from: {', '.join(supported_loggers)}."
+    )
+invalid_loggers = [item for item in loggers if item not in supported_loggers]
+if invalid_loggers:
+    raise SystemExit(
+        f"Unsupported RL_LOGGER backend(s): {', '.join(invalid_loggers)}. "
+        f"Supported veRL v0.7.0 loggers: {', '.join(supported_loggers)}."
+    )
+loggers = list(dict.fromkeys(loggers))
+project_name = (
+    os.getenv("PROJECT_NAME")
+    or os.getenv("SWANLAB_PROJ_NAME")
+    or config.get("project_name")
+    or "cot-proxy-appworld"
+)
+experiment_name = os.getenv("EXPERIMENT_NAME") or config.get("experiment_name") or algorithm
 actor_prefix = "actor_rollout_ref.actor"
 rollout_prefix = "actor_rollout_ref.rollout"
 overrides = {
@@ -93,9 +121,9 @@ overrides = {
     "custom_reward_function.name": "compute_score",
     "trainer.n_gpus_per_node": int(os.getenv("NPROC_PER_NODE", "8")),
     "trainer.use_legacy_worker_impl": "enable",
-    "trainer.logger": ["console"],
-    "trainer.project_name": "cot-proxy-appworld",
-    "trainer.experiment_name": algorithm,
+    "trainer.logger": loggers,
+    "trainer.project_name": project_name,
+    "trainer.experiment_name": experiment_name,
     "trainer.default_local_dir": str(Path(config["checkpoint_root"]) / algorithm),
     "trainer.save_freq": 10,
     "trainer.test_freq": 10,
@@ -135,7 +163,16 @@ if url_env or agent.get("remote_environment_urls"):
     overrides[f"{rollout_prefix}.agent.num_workers"] = 1
 if url_env:
     overrides["++ray_kwargs.ray_init.runtime_env.env_vars.APPWORLD_ENV_URLS"] = url_env
-for env_key in ("ROLLOUT_LOG_PATH", "ROLLOUT_LOG_MODE"):
+for env_key in (
+    "ROLLOUT_LOG_PATH",
+    "ROLLOUT_LOG_MODE",
+    "SWANLAB_API_KEY",
+    "SWANLAB_MODE",
+    "SWANLAB_LOG_DIR",
+    "SWANLAB_PROJ_NAME",
+    "WANDB_API_KEY",
+    "WANDB_MODE",
+):
     if os.getenv(env_key):
         overrides[f"++ray_kwargs.ray_init.runtime_env.env_vars.{env_key}"] = os.environ[env_key]
 use_dapo = algorithm == "dapo" or config.get("filter_groups_all_same", False)
