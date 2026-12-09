@@ -28,7 +28,7 @@ class CollectorConfig:
     concurrency: int = 1
     filter_tgc_only: bool = True
     carry_encrypted_reasoning: bool = True
-    include_fewshot: bool = True
+    include_fewshot: bool = False
     use_mock: bool = False
     remote_environment_url: str | None = None
     experiment_root: str | Path = "outputs/appworld/collection"

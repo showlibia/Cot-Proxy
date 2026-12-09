@@ -114,10 +114,6 @@ def main() -> None:
         chatter_turns += sum(turn.had_chatter_stripped for turn in record.turns)
         chatter_chars += sum(turn.chatter_chars_stripped for turn in record.turns)
         if sample.input_ids:
-            initial = record.metadata.get("initial_messages") or []
-            empty_think_blocks += sum(
-                message["role"] == "assistant" for message in initial[:-1]
-            )
             empty_think_blocks += (
                 sample.num_summary_missing_turns
                 if mode == "summary_as_cot"

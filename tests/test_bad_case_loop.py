@@ -402,3 +402,47 @@ def test_loop_detectors_dashboard_and_checkpoint_diff(tmp_path: Path) -> None:
     assert "0 -> 1 gains" in md
     triaged = list(read_jsonl(out_triage))
     assert {"t_gain", "t_reg", "t_bloat"}.issubset({r["task_id"] for r in triaged})
+
+
+def test_detect_token_loop_ignores_dotted_api_mentions_and_catches_real_loops() -> None:
+    normal_cot_turns = [
+        {
+            "turn_idx": 0,
+            "think": (
+                "First let's call apis.api_docs.show_app_descriptions() to see what apps exist. "
+                "Earlier I wondered whether apis.api_docs.show_app_descriptions() already ran. "
+                "Wait, no, we have not executed apis.api_docs.show_app_descriptions() in this session yet. "
+                "So calling print(apis.api_docs.show_app_descriptions()) is the cleanest first step. "
+                "After apis.api_docs.show_app_descriptions() returns the app dictionary, I will inspect Venmo. "
+                "Let's run apis.api_docs.show_app_descriptions() now. "
+                "Then we might check apis.api_docs.show_api_doc(app_name='venmo', api_name='list_transactions', page_index=0) "
+                "and apis.api_docs.show_api_doc(app_name='venmo', api_name='list_transactions', page_index=0) "
+                "or apis.api_docs.show_api_doc(app_name='venmo', api_name='list_transactions', page_index=0) "
+                "or apis.api_docs.show_api_doc(app_name='venmo', api_name='list_transactions', page_index=0) "
+                "or apis.api_docs.show_api_doc(app_name='venmo', api_name='list_transactions', page_index=0) "
+                "plus apis.api_docs.show_api_doc(app_name='venmo', api_name='list_transactions', page_index=0)."
+            ),
+            "code": "print(apis.api_docs.show_app_descriptions())",
+        }
+    ]
+    assert detect_token_loop(normal_cot_turns)["detected"] is False
+
+    repeated_sentence_turns = [
+        {
+            "turn_idx": 0,
+            "think": (
+                "I should double check the user profile before sending payment. "
+                "I should double check the user profile before sending payment. "
+                "I should double check the user profile before sending payment."
+            ),
+        }
+    ]
+    assert detect_token_loop(repeated_sentence_turns)["detected"] is True
+
+    repeated_ngram_turns = [
+        {
+            "turn_idx": 0,
+            "think": " ".join(["wait let me check the balance again"] * 5),
+        }
+    ]
+    assert detect_token_loop(repeated_ngram_turns)["detected"] is True

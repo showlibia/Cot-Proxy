@@ -6,6 +6,7 @@ from cot_proxy.data import (
     format_replay_sample,
     format_trajectory,
 )
+from cot_proxy.env.prompts import APPWORLD_SYSTEM_PROMPT, build_initial_messages
 from cot_proxy.schemas import ReplayRecord, TrajectoryRecord, TurnRecord
 
 END = "<|im_end|>"
@@ -172,3 +173,85 @@ def test_huggingface_fast_tokenizer_mask_boundary():
         )
         == f"<summary>Inspect.</summary>\n```python\nprint(1)\n```{END}"
     )
+
+
+@pytest.mark.parametrize("mode", ["cot_proxy", "action_only", "summary_as_cot"])
+def test_format_trajectory_strips_legacy_fewshot_and_normalizes_appworld_prompt(mode):
+    tokenizer = SimpleWhitespaceTokenizer()
+    legacy_system = (
+        APPWORLD_SYSTEM_PROMPT
+        + ' If the task is impossible, call apis.supervisor.complete_task(status="fail").'
+    )
+    legacy_initial = build_initial_messages("Check Venmo.", include_fewshot=True)
+    legacy_initial[0] = {"role": "system", "content": legacy_system}
+    record = TrajectoryRecord(
+        trajectory_id="legacy:0",
+        task_id="legacy",
+        rollout_idx=0,
+        system_prompt=legacy_system,
+        task_instruction="Check Venmo.",
+        metadata={"initial_messages": legacy_initial},
+        turns=[
+            TurnRecord(
+                turn_idx=0,
+                observation="Check Venmo.",
+                raw_response="```python\nprint(apis.api_docs.show_app_descriptions())\n```",
+                code="print(apis.api_docs.show_app_descriptions())",
+                reasoning_summary="Inspect apps.",
+            ),
+            TurnRecord(
+                turn_idx=1,
+                observation='{"venmo": "Pay friends"}',
+                raw_response='```python\napis.supervisor.complete_task(answer=42, status="success")\n```',
+                code='apis.supervisor.complete_task(answer=42, status="success")',
+                reasoning_summary=None,
+            ),
+        ],
+    )
+    sample = format_trajectory(record, tokenizer, 1000, mode)
+    decoded = tokenizer.decode(sample.input_ids)
+    supervised = tokenizer.decode([lbl for lbl in sample.labels if lbl != -100])
+
+    assert decoded.startswith(
+        f"<|im_start|>system\n{APPWORLD_SYSTEM_PROMPT}{END}\n"
+        f"<|im_start|>user\nCheck Venmo.{END}\n"
+    )
+    assert "Environment output (abridged)" not in decoded
+    assert 'status="fail"' not in decoded
+    assert "impossible" not in decoded.lower()
+    assert "apis.supervisor.complete_task()" not in decoded
+    assert "apis.supervisor.complete_task()" not in supervised
+
+    expected_empty_thinks = (
+        sample.num_summary_missing_turns
+        if mode == "summary_as_cot"
+        else sample.num_turns_kept
+    )
+    assert decoded.count("<think>\n\n</think>\n") == expected_empty_thinks
+    assert sample.num_masked_think_tokens == expected_empty_thinks * len(
+        tokenizer.encode("<think>\n\n</think>\n", add_special_tokens=False)
+    )
+
+
+def test_format_trajectory_preserves_custom_non_appworld_system_prompt():
+    tokenizer = SimpleWhitespaceTokenizer()
+    record = teacher_record().model_copy(
+        update={
+            "metadata": {
+                "initial_messages": [
+                    {"role": "system", "content": "Custom sandbox prompt."},
+                    {"role": "user", "content": "Fake example."},
+                    {"role": "assistant", "content": "```python\nprint('fake')\n```"},
+                    {"role": "user", "content": "Instruction."},
+                ]
+            }
+        }
+    )
+    sample = format_trajectory(record, tokenizer, 500, "cot_proxy")
+    decoded = tokenizer.decode(sample.input_ids)
+    assert decoded.startswith(
+        f"<|im_start|>system\nCustom sandbox prompt.{END}\n"
+        f"<|im_start|>user\nInstruction.{END}\n"
+    )
+    assert "Fake example." not in decoded
+    assert "print('fake')" not in decoded

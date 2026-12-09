@@ -1,4 +1,4 @@
-"""ReAct prompts for AppWorld with a LOOP-style one-shot example."""
+"""ReAct prompts for AppWorld."""
 
 from .action_parser import format_clean_code_block
 
@@ -10,7 +10,7 @@ Use apis.api_docs.show_api_descriptions(app_name=...) and apis.api_docs.show_api
 Many list/search APIs are paginated (e.g. page_index, page_limit); always iterate through all pages until empty so you do not miss items.
 Use apis.supervisor.show_profile() and apis.supervisor.show_account_passwords() when user identity or credentials are needed.
 Use each observation to choose the next action.
-When you have finished the task, call apis.supervisor.complete_task(status="success") — if the task asks for a specific answer (e.g. a title, name, or number), pass ONLY the exact concise value (bare number or exact string, not a full sentence) via apis.supervisor.complete_task(answer=..., status="success"). If the task is impossible, call apis.supervisor.complete_task(status="fail")."""
+When you have finished the task, call apis.supervisor.complete_task(status="success") — if the task asks for a specific answer (e.g. a title, name, or number), pass ONLY the exact concise value (bare number or exact string, not a full sentence) via apis.supervisor.complete_task(answer=..., status="success")."""
 
 APPWORLD_FEWSHOT_MESSAGES = (
     {
@@ -35,7 +35,7 @@ APPWORLD_FEWSHOT_MESSAGES = (
 
 
 def build_initial_messages(
-    task_instruction: str, include_fewshot: bool = True
+    task_instruction: str, include_fewshot: bool = False
 ) -> list[dict[str, str]]:
     messages = [{"role": "system", "content": APPWORLD_SYSTEM_PROMPT}]
     if include_fewshot:

@@ -4,7 +4,8 @@ import re
 from dataclasses import dataclass, field
 from typing import Any, Literal, Protocol
 
-from ..env.action_parser import extract_python_action, format_clean_code_block
+from ..env.action_parser import format_clean_code_block
+from ..env.prompts import APPWORLD_SYSTEM_PROMPT
 from ..schemas import FormattedSample, ReplayRecord, TrajectoryRecord
 
 FormatMode = Literal["cot_proxy", "action_only", "summary_as_cot"]
@@ -80,6 +81,23 @@ def _assistant(
     tokens.add(f"{summary_prefix}{action}{_END}", supervise=True)
 
 
+def _resolve_system_prompt(record: TrajectoryRecord) -> str | None:
+    initial_messages = record.metadata.get("initial_messages") or []
+    system_prompt = next(
+        (
+            str(message["content"])
+            for message in initial_messages
+            if message.get("role") == "system" and message.get("content")
+        ),
+        None,
+    )
+    if not system_prompt:
+        system_prompt = record.system_prompt or None
+    if system_prompt and "AppWorld" in system_prompt:
+        return APPWORLD_SYSTEM_PROMPT
+    return system_prompt
+
+
 def format_trajectory(
     record: TrajectoryRecord,
     tokenizer: TokenizerProtocol,
@@ -101,18 +119,9 @@ def format_trajectory(
         )
 
     tokens = _Tokens(tokenizer)
-    initial_messages = record.metadata.get("initial_messages") or []
-    if initial_messages:
-        # The final initial user message is grouped with the first rollout action.
-        for message in initial_messages[:-1]:
-            role, content = message["role"], message["content"]
-            if role == "assistant":
-                _assistant(tokens, extract_python_action(content).code, None, mode)
-                tokens.add("\n")
-            else:
-                tokens.add(_message(role, content))
-    elif record.system_prompt:
-        tokens.add(_message("system", record.system_prompt))
+    system_prompt = _resolve_system_prompt(record)
+    if system_prompt:
+        tokens.add(_message("system", system_prompt))
 
     kept = missing = 0
     for turn in record.turns[:max_turns_override]:

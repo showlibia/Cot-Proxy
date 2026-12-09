@@ -147,13 +147,17 @@ def test_format_clean_code_block():
     assert extract_python_action(block).code == code
 
 
-def test_initial_messages_include_optional_loop_example():
+def test_initial_messages_default_clean_and_optional_loop_example():
     instruction = "Find the pending orders."
-    with_example = build_initial_messages(instruction)
-    without_example = build_initial_messages(instruction, include_fewshot=False)
-    assert without_example == [with_example[0], with_example[-1]]
-    assert with_example[0]["role"] == "system"
-    assert with_example[-1] == {"role": "user", "content": instruction}
+    default_messages = build_initial_messages(instruction)
+    assert len(default_messages) == 2
+    assert [message["role"] for message in default_messages] == ["system", "user"]
+    assert default_messages[-1] == {"role": "user", "content": instruction}
+    assert 'status="fail"' not in default_messages[0]["content"]
+    assert "impossible" not in default_messages[0]["content"].lower()
+
+    with_example = build_initial_messages(instruction, include_fewshot=True)
+    assert default_messages == [with_example[0], with_example[-1]]
     example_actions = [
         extract_python_action(message["content"]).code
         for message in with_example[1:-1]

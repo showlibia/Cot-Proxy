@@ -15,8 +15,13 @@ from collections.abc import Mapping, Sequence
 from typing import Any
 
 _API_CALL_RE = re.compile(r"\bapis\.([a-zA-Z0-9_]+)\.([a-zA-Z0-9_]+)\s*\(")
-_SENTENCE_SPLIT_RE = re.compile(r"(?:[\n.!?。！？]+)")
-_WORD_RE = re.compile(r"[a-zA-Z0-9_]+")
+_SENTENCE_SPLIT_RE = re.compile(r"(?:\n+|[.!?]+(?=\s|$)|[。！？]+)")
+_WORD_RE = re.compile(r"[a-zA-Z0-9_]+(?:\.[a-zA-Z0-9_]+)*")
+
+
+def _is_code_or_api_ngram(ngram: tuple[str, ...]) -> bool:
+    """Return True if an n-gram is mostly dotted/snake_case code or API identifiers."""
+    return sum(1 for token in ngram if "." in token or "_" in token) >= 2
 
 
 def _percentile(values: Sequence[float], q: float) -> float:
@@ -53,12 +58,12 @@ def detect_token_loop(turns: Sequence[Mapping[str, Any]]) -> dict[str, Any]:
         text = str(turn.get("think") or turn.get("reasoning_summary") or "")
         if not text:
             continue
-        # Check repeated normalized sentences/clauses (>= 3 times, >= 12 chars).
+        # Check repeated normalized sentences/clauses (>= 3 times, >= 25 chars).
         clauses = [
             re.sub(r"\s+", " ", part.strip().lower())
             for part in _SENTENCE_SPLIT_RE.split(text)
         ]
-        clause_counts = Counter(c for c in clauses if len(c) >= 12)
+        clause_counts = Counter(c for c in clauses if len(c) >= 25)
         top_clause = clause_counts.most_common(1)
         if top_clause and top_clause[0][1] >= 3:
             loop_turns.append(turn_idx)
@@ -66,12 +71,16 @@ def detect_token_loop(turns: Sequence[Mapping[str, Any]]) -> dict[str, Any]:
                 f"turn {turn_idx}: repeated clause x{top_clause[0][1]} ({top_clause[0][0][:60]})"
             )
             continue
-        # Check repeated 6-word n-grams (>= 4 times).
+        # Check repeated 6-word prose n-grams (>= 5 times), ignoring code/API identifier runs.
         words = _WORD_RE.findall(text.lower())
-        if len(words) >= 24:
-            ngrams = Counter(tuple(words[i : i + 6]) for i in range(len(words) - 5))
+        if len(words) >= 30:
+            ngrams = Counter(
+                ng
+                for i in range(len(words) - 5)
+                if not _is_code_or_api_ngram(ng := tuple(words[i : i + 6]))
+            )
             top_ng = ngrams.most_common(1)
-            if top_ng and top_ng[0][1] >= 4:
+            if top_ng and top_ng[0][1] >= 5:
                 loop_turns.append(turn_idx)
                 phrase = " ".join(top_ng[0][0])
                 evidence.append(

@@ -120,7 +120,7 @@ def test_parallel_collection_resumes_and_can_export_filtered_attempts(tmp_path):
     tokenizer = SimpleWhitespaceTokenizer()
     formatted = format_trajectory(record, tokenizer, 500)
     decoded = tokenizer.decode(formatted.input_ids)
-    assert decoded.count("<|im_start|>assistant\n<think>\n\n</think>\n") == 4
+    assert decoded.count("<|im_start|>assistant\n<think>\n\n</think>\n") == 2
     assert "First." not in decoded
     assert formatted.num_turns_kept == 2
     with _client(respond) as client:
@@ -277,7 +277,6 @@ def test_rl_dataset_writes_verl_messages_and_typed_metadata(tmp_path):
         ["task-1", "task-1", "task-2"],
         path,
         split="test_normal",
-        include_fewshot=False,
         task_loader=lambda task_id: AppWorldTaskPrompt(
             f"Solve {task_id}.", "scenario-1"
         ),
@@ -287,6 +286,8 @@ def test_rl_dataset_writes_verl_messages_and_typed_metadata(tmp_path):
     row = table.to_pylist()[0]
     assert row["data_source"] == row["ability"] == row["agent_name"] == "appworld"
     assert [message["role"] for message in row["prompt"]] == ["system", "user"]
+    assert 'status="fail"' not in row["prompt"][0]["content"]
+    assert "impossible" not in row["prompt"][0]["content"].lower()
     assert row["prompt"][-1]["content"] == "Solve task-1."
     assert row["reward_model"] == {"style": "rule", "ground_truth": "task-1"}
     assert row["extra_info"] == {

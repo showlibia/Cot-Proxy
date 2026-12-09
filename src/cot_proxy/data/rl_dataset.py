@@ -43,7 +43,7 @@ def build_rl_dataset(
     split: str = "train",
     task_loader: Callable[[str], AppWorldTaskPrompt] | None = None,
     use_mock: bool = False,
-    include_fewshot: bool = True,
+    include_fewshot: bool = False,
 ) -> int:
     """Write one typed Parquet row per task and return the row count."""
     import pyarrow as pa

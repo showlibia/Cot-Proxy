@@ -170,7 +170,7 @@ async def evaluate_appworld(
     max_total_tokens: int = 65536,
     enable_thinking: bool = True,
     prefill_think_start: bool = True,
-    include_fewshot: bool = True,
+    include_fewshot: bool = False,
     experiment_root: str | Path = "outputs/appworld/eval",
     use_mock: bool = False,
     env_factory: EnvFactory | None = None,

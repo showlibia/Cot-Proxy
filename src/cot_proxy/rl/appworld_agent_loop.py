@@ -165,7 +165,7 @@ class AppWorldAgentLoop(AgentLoopBase):
         experiment_root: str | Path = "outputs/appworld/rl",
         enable_thinking: bool | None = None,
         prefill_think_start: bool = True,
-        include_fewshot: bool = True,
+        include_fewshot: bool = False,
         use_mock: bool = False,
         env_factory: EnvFactory | None = None,
         rollout_log_path: str | Path | None = None,
