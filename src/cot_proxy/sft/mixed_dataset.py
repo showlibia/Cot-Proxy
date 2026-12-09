@@ -74,23 +74,29 @@ class MixedRatioBatchSampler(Sampler[list[int]]):
         teacher_per_step: int = 17,
         replay_per_step: int = 3,
         seed: int = 42,
+        epoch_anchor: Literal["max", "teacher"] = "max",
     ) -> None:
         self.pools = (dataset.teacher_indices, dataset.replay_indices)
         self.counts = (teacher_per_step, replay_per_step)
         if min(self.counts) < 0 or sum(self.counts) == 0:
             raise ValueError("sample counts must be nonnegative with a positive sum")
+        if epoch_anchor not in ("max", "teacher"):
+            raise ValueError("epoch_anchor must be 'max' or 'teacher'")
         for pool, count in zip(self.pools, self.counts, strict=True):
             if count and not pool:
                 raise ValueError(
                     "each enabled sample pool must contain at least one sample"
                 )
         self.seed = seed
+        self.epoch_anchor = epoch_anchor
         self.epoch = 0
 
     def set_epoch(self, epoch: int) -> None:
         self.epoch = epoch
 
     def __len__(self) -> int:
+        if self.epoch_anchor == "teacher" and self.counts[0] > 0:
+            return ceil(len(self.pools[0]) / self.counts[0])
         return max(
             ceil(len(pool) / count)
             for pool, count in zip(self.pools, self.counts, strict=True)
@@ -99,14 +105,38 @@ class MixedRatioBatchSampler(Sampler[list[int]]):
 
     def __iter__(self) -> Iterator[list[int]]:
         generator = torch.Generator().manual_seed(self.seed + self.epoch)
+        steps = len(self)
 
         def cycle_pool(pool: range) -> Iterator[int]:
             while True:
                 for index in torch.randperm(len(pool), generator=generator).tolist():
                     yield pool[index]
 
-        streams = [cycle_pool(pool) for pool in self.pools]
-        for _ in range(len(self)):
+        def strided_pool(pool: range, count: int) -> Iterator[int]:
+            total_draws = steps * count
+            if not total_draws:
+                return
+            pool_size = len(pool)
+            start = self.epoch * total_draws
+            end = start + total_draws
+            first_cycle = start // pool_size
+            last_cycle = (end - 1) // pool_size
+            for cycle in range(first_cycle, last_cycle + 1):
+                cycle_generator = torch.Generator().manual_seed(self.seed + cycle)
+                perm = torch.randperm(pool_size, generator=cycle_generator).tolist()
+                lo = start - cycle * pool_size if cycle == first_cycle else 0
+                hi = end - cycle * pool_size if cycle == last_cycle else pool_size
+                for index in perm[lo:hi]:
+                    yield pool[index]
+
+        if self.epoch_anchor == "teacher" and self.counts[0] > 0:
+            streams = [
+                cycle_pool(self.pools[0]),
+                strided_pool(self.pools[1], self.counts[1]),
+            ]
+        else:
+            streams = [cycle_pool(pool) for pool in self.pools]
+        for _ in range(steps):
             batch = [
                 next(stream)
                 for stream, count in zip(streams, self.counts, strict=True)

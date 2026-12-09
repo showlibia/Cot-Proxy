@@ -1,6 +1,7 @@
 model: Qwen/Qwen3-4B-Thinking-2507
 format_mode: action_only
 epochs: 8
+epoch_anchor: teacher
 max_length: 65536
 lora_rank: 16
 lora_alpha: 32

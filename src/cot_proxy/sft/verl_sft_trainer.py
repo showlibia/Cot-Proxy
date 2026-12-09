@@ -62,6 +62,7 @@ class CoTProxySFTConfig(BaseModel):
     model: str = "Qwen/Qwen3-4B-Thinking-2507"
     format_mode: Literal["cot_proxy", "action_only", "summary_as_cot"] = "cot_proxy"
     epochs: int = Field(default=8, gt=0)
+    epoch_anchor: Literal["teacher", "max"] = "teacher"
     max_length: int = Field(default=65536, gt=1)
     lora_rank: int = Field(default=16, gt=0)
     lora_alpha: int = Field(default=32, gt=0)
@@ -190,7 +191,11 @@ class CoTProxyFSDPSFTTrainer(FSDPSFTTrainer):
 
         config = self.config.cot_proxy
         sampler = MixedRatioBatchSampler(
-            train_dataset, config.teacher_per_step, config.replay_per_step, config.seed
+            train_dataset,
+            config.teacher_per_step,
+            config.replay_per_step,
+            config.seed,
+            epoch_anchor=config.epoch_anchor,
         )
         self.train_sampler = _RankBatchSampler(
             sampler, dist.get_rank(), dist.get_world_size(), len(train_dataset)

@@ -296,6 +296,79 @@ def test_sampler_ratio_coverage_and_epoch_determinism(tmp_path):
         assert set(index for batch in batches for index in batch) == set(range(47))
 
 
+def test_sampler_epoch_anchor_teacher_length_ratio_and_distinct_replay():
+    dataset = MixedReplayDataset(
+        [_sample(index, "teacher") for index in range(252)],
+        [_sample(index, "replay") for index in range(1000)],
+    )
+    max_sampler = MixedRatioBatchSampler(dataset, seed=42)
+    assert len(max_sampler) == 334
+
+    sampler = MixedRatioBatchSampler(dataset, seed=42, epoch_anchor="teacher")
+    other = MixedRatioBatchSampler(dataset, seed=42, epoch_anchor="teacher")
+    assert len(sampler) == 15
+
+    replay_draws = []
+    for epoch in range(8):
+        sampler.set_epoch(epoch)
+        other.set_epoch(epoch)
+        batches = list(sampler)
+        assert len(batches) == 15
+        assert batches == list(other)
+        epoch_teacher = set()
+        for batch in batches:
+            assert Counter(dataset[index]["sample_type"] for index in batch) == {
+                "teacher": 17,
+                "replay": 3,
+            }
+            for index in batch:
+                if dataset[index]["sample_type"] == "teacher":
+                    epoch_teacher.add(index)
+                else:
+                    replay_draws.append(index)
+        assert epoch_teacher == set(range(252))
+
+    assert len(replay_draws) == 8 * 15 * 3 == 360
+    assert len(set(replay_draws)) == 360
+
+
+def test_sampler_epoch_anchor_teacher_wraps_replay_pool_cleanly():
+    dataset = MixedReplayDataset(
+        [_sample(index, "teacher") for index in range(34)],
+        [_sample(index, "replay") for index in range(10)],
+    )
+    sampler = MixedRatioBatchSampler(
+        dataset, teacher_per_step=17, replay_per_step=3, seed=7, epoch_anchor="teacher"
+    )
+    assert len(sampler) == 2
+
+    replay_draws = []
+    for epoch in range(4):
+        sampler.set_epoch(epoch)
+        for batch in sampler:
+            replay_draws.extend(
+                index for index in batch if dataset[index]["sample_type"] == "replay"
+            )
+
+    assert len(replay_draws) == 24
+    assert len(set(replay_draws[:9])) == 9
+    assert set(replay_draws[:12]) == set(range(34, 44))
+    counts = Counter(replay_draws)
+    assert set(counts) == set(range(34, 44))
+    assert sorted(counts.values()) == [2] * 6 + [3] * 4
+
+
+def test_sampler_epoch_anchor_teacher_replay_only_fallback():
+    dataset = MixedReplayDataset((), [_sample(index, "replay") for index in range(7)])
+    sampler = MixedRatioBatchSampler(
+        dataset, teacher_per_step=0, replay_per_step=3, seed=7, epoch_anchor="teacher"
+    )
+    assert len(sampler) == 3
+    batches = list(sampler)
+    assert len(batches) == 3
+    assert set(index for batch in batches for index in batch) == set(range(7))
+
+
 def test_rank_partition_preserves_global_ratio_for_eight_gpus():
     dataset = MixedReplayDataset(
         [_sample(index, "teacher") for index in range(22)],
@@ -328,6 +401,7 @@ def test_sft_yaml_config(mode):
     root = Path(__file__).resolve().parents[1]
     config = CoTProxySFTConfig.from_yaml(root / "configs" / f"sft_{mode}.yaml")
     assert config.format_mode == mode
+    assert config.epoch_anchor == "teacher"
     assert config.fsdp.strategy == "fsdp2"
     assert (config.teacher_per_step, config.replay_per_step) == (17, 3)
 
