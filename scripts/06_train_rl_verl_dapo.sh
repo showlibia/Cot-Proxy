@@ -73,6 +73,14 @@ project_name = (
     or "cot-proxy-appworld"
 )
 experiment_name = os.getenv("EXPERIMENT_NAME") or config.get("experiment_name") or algorithm
+raw_gpu_mem_util = os.getenv("ROLLOUT_GPU_MEM_UTIL")
+gpu_mem_util = (
+    float(raw_gpu_mem_util)
+    if raw_gpu_mem_util is not None and raw_gpu_mem_util.strip()
+    else rollout["gpu_memory_utilization"]
+)
+if not (0.0 < gpu_mem_util <= 1.0):
+    raise SystemExit("ROLLOUT_GPU_MEM_UTIL must be in (0, 1].")
 actor_prefix = "actor_rollout_ref.actor"
 rollout_prefix = "actor_rollout_ref.rollout"
 overrides = {
@@ -111,7 +119,7 @@ overrides = {
     f"{rollout_prefix}.n": config["n_rollouts_per_task"],
     f"{rollout_prefix}.temperature": rollout["temperature"],
     f"{rollout_prefix}.top_p": rollout["top_p"],
-    f"{rollout_prefix}.gpu_memory_utilization": rollout["gpu_memory_utilization"],
+    f"{rollout_prefix}.gpu_memory_utilization": gpu_mem_util,
     f"{rollout_prefix}.tensor_model_parallel_size": int(os.getenv("ROLLOUT_TP_SIZE", "1")),
     f"{rollout_prefix}.max_model_len": prompt_length + response_length,
     f"{rollout_prefix}.multi_turn.enable": True,
@@ -157,6 +165,14 @@ if rollout["name"] == "vllm":
     # v0.7.0's async server resets its local max_model_len from HF config
     # before merging engine_kwargs into the vLLM CLI arguments.
     overrides[f"++{rollout_prefix}.engine_kwargs.vllm.max_model_len"] = "${actor_rollout_ref.rollout.max_model_len}"
+    if "enable_prefix_caching" in rollout:
+        overrides[f"++{rollout_prefix}.engine_kwargs.vllm.enable_prefix_caching"] = bool(
+            rollout["enable_prefix_caching"]
+        )
+    if "enable_chunked_prefill" in rollout:
+        chunked_prefill = bool(rollout["enable_chunked_prefill"])
+        overrides[f"{rollout_prefix}.enable_chunked_prefill"] = chunked_prefill
+        overrides[f"++{rollout_prefix}.engine_kwargs.vllm.enable_chunked_prefill"] = chunked_prefill
 url_env = os.getenv("APPWORLD_ENV_URLS") or os.getenv("APPWORLD_ENV_URL")
 if url_env or agent.get("remote_environment_urls"):
     # One Ray actor owns the queue. Its sample coroutines still run concurrently.

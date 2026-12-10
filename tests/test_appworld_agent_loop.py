@@ -505,6 +505,10 @@ def test_stage2_launcher_overrides(algorithm, n, low, high, kl, agg, filter_grou
     assert cfg["trainer.logger"] == ["console", "swanlab"]
     assert cfg["trainer.project_name"] == "cot-proxy-appworld"
     assert cfg["trainer.experiment_name"] == algorithm
+    assert cfg[rollout + "gpu_memory_utilization"] == pytest.approx(0.6)
+    assert cfg[rollout + "enable_chunked_prefill"] is True
+    assert cfg["++" + rollout + "engine_kwargs.vllm.enable_prefix_caching"] is True
+    assert cfg["++" + rollout + "engine_kwargs.vllm.enable_chunked_prefill"] is True
     assert "++ray_kwargs.ray_init.runtime_env.env_vars.SWANLAB_API_KEY" not in cfg
 
 
@@ -513,6 +517,7 @@ def test_stage2_launcher_env_overrides_n_rollouts_and_filter_groups():
         ALGORITHM="grpo",
         N_ROLLOUTS="24",
         FILTER_GROUPS="false",
+        ROLLOUT_GPU_MEM_UTIL="0.55",
     )
     output = subprocess.check_output(
         [_bash(), "scripts/06_train_rl_verl_dapo.sh", "--print-overrides"],
@@ -524,7 +529,21 @@ def test_stage2_launcher_env_overrides_n_rollouts_and_filter_groups():
         for k, v in (line.split("=", 1) for line in output.splitlines())
     }
     assert cfg["actor_rollout_ref.rollout.n"] == 24
+    assert cfg["actor_rollout_ref.rollout.gpu_memory_utilization"] == pytest.approx(
+        0.55
+    )
     assert "algorithm.filter_groups.enable" not in cfg
+
+    bad_env = _clean_stage2_env(ALGORITHM="grpo", ROLLOUT_GPU_MEM_UTIL="1.5")
+    bad_result = subprocess.run(
+        [_bash(), "scripts/06_train_rl_verl_dapo.sh", "--print-overrides"],
+        env=bad_env,
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    assert bad_result.returncode != 0
+    assert "ROLLOUT_GPU_MEM_UTIL" in bad_result.stderr
 
 
 def test_stage2_launcher_logger_and_tracking_env_overrides():
@@ -593,12 +612,49 @@ def test_stage2_launcher_rejects_invalid_rl_logger(bad_logger):
 
 
 @pytest.mark.parametrize(
-    "script", ["06_train_rl_verl_dapo.sh", "06a_start_appworld_pool.sh"]
+    "script",
+    [
+        "06_train_rl_verl_dapo.sh",
+        "06a_start_appworld_pool.sh",
+        "07a_start_vllm_pool.sh",
+    ],
 )
 def test_stage2_bash_syntax_and_lf(script):
     path = Path("scripts", script)
     assert b"\r" not in path.read_bytes()
     subprocess.run([_bash(), "-n", path.as_posix()], check=True)
+
+
+def test_vllm_pool_launcher_flags_and_validation():
+    script_text = Path("scripts/07a_start_vllm_pool.sh").read_text(encoding="utf-8")
+    assert "--enable-prefix-caching" in script_text
+    assert "--enable-chunked-prefill" in script_text
+    assert "--enforce-eager" not in script_text
+    assert "export VLLM_BASE_URLS=" in script_text
+
+    env = dict(os.environ)
+    env.pop("GPUS", None)
+    env.pop("CUDA_VISIBLE_DEVICES", None)
+    env["MODEL_PATH"] = "Qwen/Qwen3-8B"
+    missing = subprocess.run(
+        [_bash(), "scripts/07a_start_vllm_pool.sh"],
+        env=env,
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    assert missing.returncode == 2
+    assert "GPUS" in missing.stderr
+
+    bad_gpu = subprocess.run(
+        [_bash(), "scripts/07a_start_vllm_pool.sh"],
+        env={**env, "GPUS": "0,bad"},
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    assert bad_gpu.returncode == 2
+    assert "Invalid GPU index" in bad_gpu.stderr
 
 
 @pytest.mark.asyncio

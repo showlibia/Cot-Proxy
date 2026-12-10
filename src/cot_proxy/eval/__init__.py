@@ -1,6 +1,12 @@
 """Policy evaluation."""
 
-from .appworld_eval import OpenAICompletionGenerator, evaluate_appworld
+from .appworld_eval import (
+    OpenAICompletionGenerator,
+    StickyEndpointPool,
+    build_completion_generators,
+    evaluate_appworld,
+    should_trust_env,
+)
 from .bad_case_analysis import (
     analyze_rollouts,
     classify_bad_case,
@@ -15,7 +21,9 @@ from .kl_drift import compute_holdout_kl_drift
 
 __all__ = [
     "OpenAICompletionGenerator",
+    "StickyEndpointPool",
     "analyze_rollouts",
+    "build_completion_generators",
     "classify_bad_case",
     "compare_checkpoints",
     "compute_holdout_kl_drift",
@@ -25,4 +33,5 @@ __all__ = [
     "evaluate_appworld",
     "export_harbor_job",
     "render_audit_markdown",
+    "should_trust_env",
 ]

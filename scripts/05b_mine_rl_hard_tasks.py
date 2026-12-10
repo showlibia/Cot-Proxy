@@ -15,7 +15,6 @@ from collections import defaultdict, deque
 from collections.abc import Sequence
 from pathlib import Path
 from typing import Any
-from urllib.parse import urlsplit
 
 import httpx
 from dotenv import load_dotenv
@@ -26,7 +25,11 @@ from cot_proxy.data import (
     filter_rl_tasks_by_probe,
 )
 from cot_proxy.env.appworld_env import load_task_ids
-from cot_proxy.eval import OpenAICompletionGenerator
+from cot_proxy.eval import (
+    StickyEndpointPool,
+    build_completion_generators,
+    should_trust_env,
+)
 from cot_proxy.rl.appworld_agent_loop import AppWorldAgentLoop, TokenGeneration
 from cot_proxy.schemas import write_jsonl
 
@@ -91,6 +94,20 @@ def _resolve_remote_urls(args: argparse.Namespace) -> list[str]:
     return _parse_csv(raw_urls)
 
 
+def resolve_base_urls(args: argparse.Namespace) -> list[str]:
+    raw_urls = (
+        args.base_urls
+        or args.base_url
+        or os.getenv("VLLM_BASE_URLS")
+        or os.getenv("VLLM_BASE_URL")
+        or "http://localhost:8000/v1"
+    )
+    urls = _parse_csv(raw_urls)
+    if not urls:
+        raise ValueError("At least one vLLM completion base URL must be provided.")
+    return urls
+
+
 async def _run_multi_rollout_probe(
     args: argparse.Namespace, candidate_task_ids: Sequence[str]
 ) -> list[dict[str, Any]]:
@@ -99,17 +116,19 @@ async def _run_multi_rollout_probe(
         max(1, len(remote_urls)) if remote_urls else (8 if args.use_mock else 1)
     )
     max_concurrency = max(1, args.max_concurrency or default_concurrency)
-    semaphore = asyncio.Semaphore(max_concurrency)
     sampling_params = {
         "temperature": args.temperature,
         "top_p": args.top_p,
     }
 
-    async def _run_with_loop(
-        loop: AppWorldAgentLoop, trace_by_key: defaultdict[Any, deque[dict[str, Any]]]
+    async def _run_with_loops(
+        loops: Sequence[AppWorldAgentLoop],
+        trace_by_key: defaultdict[Any, deque[dict[str, Any]]],
     ) -> list[dict[str, Any]]:
+        pool = StickyEndpointPool(loops, concurrency=max_concurrency)
+
         async def _probe_one(task_id: str, rollout_idx: int) -> dict[str, Any]:
-            async with semaphore:
+            async with pool.acquire() as loop:
                 try:
                     output = await loop.run(sampling_params, task_id=task_id)
                     extra = output.extra_fields
@@ -210,35 +229,44 @@ async def _run_multi_rollout_probe(
             use_mock=True,
             on_rollout=_capture_trace,
         )
-        return await _run_with_loop(loop, trace_store)
+        return await _run_with_loops([loop], trace_store)
 
     from transformers import AutoTokenizer
 
     tokenizer = AutoTokenizer.from_pretrained(args.checkpoint)
-    base_url = args.base_url or "http://localhost:8000/v1"
-    trust_env = urlsplit(base_url).hostname not in {"127.0.0.1", "localhost", "::1"}
-    async with httpx.AsyncClient(timeout=120.0, trust_env=trust_env) as client:
-        generator = OpenAICompletionGenerator(
+    base_urls = resolve_base_urls(args)
+    trust_env = should_trust_env(base_urls)
+    limits = httpx.Limits(
+        max_connections=max(64, max_concurrency * 4),
+        max_keepalive_connections=max(32, max_concurrency * 2),
+    )
+    async with httpx.AsyncClient(
+        timeout=300.0, limits=limits, trust_env=trust_env
+    ) as client:
+        generators = build_completion_generators(
             client,
             tokenizer,
             model=args.model or args.checkpoint,
-            base_url=base_url,
+            base_urls=base_urls,
             api_key=args.api_key
             or os.getenv("VLLM_API_KEY")
             or os.getenv("OPENAI_API_KEY"),
             return_token_ids=args.return_token_ids,
         )
-        loop = AppWorldAgentLoop(
-            tokenizer=tokenizer,
-            server_manager=generator,
-            max_turns=args.max_turns,
-            max_observation_tokens=args.max_observation_tokens,
-            remote_environment_urls=remote_urls or None,
-            experiment_prefix="rl_probe",
-            experiment_root=args.output_dir / "sandboxes",
-            on_rollout=_capture_trace,
-        )
-        return await _run_with_loop(loop, trace_store)
+        loops = [
+            AppWorldAgentLoop(
+                tokenizer=tokenizer,
+                server_manager=generator,
+                max_turns=args.max_turns,
+                max_observation_tokens=args.max_observation_tokens,
+                remote_environment_urls=remote_urls or None,
+                experiment_prefix="rl_probe",
+                experiment_root=args.output_dir / "sandboxes",
+                on_rollout=_capture_trace,
+            )
+            for generator in generators
+        ]
+        return await _run_with_loops(loops, trace_store)
 
 
 def build_parser() -> argparse.ArgumentParser:
@@ -260,7 +288,15 @@ def build_parser() -> argparse.ArgumentParser:
         help="Optional comma-separated official AppWorld splits (e.g. 'train') instead of --splits-json.",
     )
     parser.add_argument("--checkpoint", required=True)
-    parser.add_argument("--base-url", default="http://localhost:8000/v1")
+    parser.add_argument(
+        "--base-urls",
+        help="Comma-separated vLLM completion endpoints for multi-GPU sticky-per-rollout probing (or set VLLM_BASE_URLS).",
+    )
+    parser.add_argument(
+        "--base-url",
+        default=None,
+        help="Single vLLM completion endpoint (default: http://localhost:8000/v1).",
+    )
     parser.add_argument("--api-key")
     parser.add_argument("--model")
     parser.add_argument(
@@ -324,6 +360,8 @@ def main(argv: Sequence[str] | None = None) -> None:
     args = parser.parse_args(argv)
     if args.rollouts_per_task < 1:
         parser.error("--rollouts-per-task must be positive.")
+    if args.max_concurrency < 0:
+        parser.error("--max-concurrency must be nonnegative.")
     load_dotenv()
 
     probe_splits = _parse_csv(args.probe_splits)

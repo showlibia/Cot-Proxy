@@ -4,21 +4,21 @@ import argparse
 import asyncio
 import json
 import os
+from collections.abc import Sequence
 from dataclasses import replace
 from itertools import islice
 from pathlib import Path
-from urllib.parse import urlsplit
 
 import httpx
 from dotenv import load_dotenv
 
 from cot_proxy.data import SimpleWhitespaceTokenizer
-from cot_proxy.env.appworld_env import create_appworld_env
 from cot_proxy.eval import (
-    OpenAICompletionGenerator,
+    build_completion_generators,
     compute_holdout_kl_drift,
     evaluate_appworld,
     export_harbor_job,
+    should_trust_env,
 )
 from cot_proxy.eval.appworld_eval import write_appworld_report
 from cot_proxy.eval.single_turn_hooks import (
@@ -46,6 +46,47 @@ class MockTokenizer(SimpleWhitespaceTokenizer):
         return super().decode(input_ids)
 
 
+def _parse_csv(raw: str | None) -> list[str]:
+    if not raw:
+        return []
+    return [item.strip() for item in raw.split(",") if item.strip()]
+
+
+def resolve_remote_urls(args: argparse.Namespace) -> list[str]:
+    raw_urls = (
+        args.remote_env_urls
+        or args.remote_env_url
+        or os.getenv("APPWORLD_ENV_URLS")
+        or os.getenv("APPWORLD_ENV_URL")
+        or ""
+    )
+    return _parse_csv(raw_urls)
+
+
+def resolve_base_urls(args: argparse.Namespace) -> list[str]:
+    raw_urls = (
+        args.base_urls
+        or args.base_url
+        or os.getenv("VLLM_BASE_URLS")
+        or os.getenv("VLLM_BASE_URL")
+        or "http://localhost:8000/v1"
+    )
+    urls = _parse_csv(raw_urls)
+    if not urls:
+        raise ValueError("At least one vLLM completion base URL must be provided.")
+    return urls
+
+
+def resolve_concurrency(
+    args: argparse.Namespace, remote_urls: Sequence[str]
+) -> int:
+    if args.concurrency is not None:
+        if args.concurrency < 1:
+            raise ValueError("--concurrency must be at least 1.")
+        return args.concurrency
+    return len(remote_urls) if len(remote_urls) > 1 else 1
+
+
 async def _evaluate(args):
     task_ids = None
     split_label = args.split
@@ -53,6 +94,8 @@ async def _evaluate(args):
         manifest = json.loads(args.splits_json.read_text(encoding="utf-8"))
         task_ids = list(manifest["splits"][args.split_key])
         split_label = args.split_key
+    remote_urls = [] if args.use_mock else resolve_remote_urls(args)
+    concurrency = resolve_concurrency(args, remote_urls)
     options = {
         "checkpoint": args.checkpoint,
         "split": split_label,
@@ -61,6 +104,7 @@ async def _evaluate(args):
         "experiment_root": args.output_dir / "sandboxes",
         "output_dir": args.output_dir,
         "save_rollouts": not args.no_save_rollouts,
+        "concurrency": concurrency,
     }
     if args.use_mock:
         tokenizer = MockTokenizer()
@@ -76,37 +120,30 @@ async def _evaluate(args):
 
     from transformers import AutoTokenizer
 
-    raw_urls = (
-        args.remote_env_urls
-        or args.remote_env_url
-        or os.getenv("APPWORLD_ENV_URLS")
-        or os.getenv("APPWORLD_ENV_URL")
-        or ""
-    )
-    remote_urls = [u.strip() for u in raw_urls.split(",") if u.strip()]
-    if len(remote_urls) > 1:
+    if remote_urls:
         options["remote_environment_urls"] = remote_urls
-    elif len(remote_urls) == 1:
-        url = remote_urls[0]
-        options["env_factory"] = lambda tid, exp, _u=url: create_appworld_env(
-            tid, exp, remote_environment_url=_u
-        )
 
     tokenizer = AutoTokenizer.from_pretrained(args.checkpoint)
-    base_url = args.base_url or "http://localhost:8000/v1"
-    trust_env = urlsplit(base_url).hostname not in {"127.0.0.1", "localhost", "::1"}
-    async with httpx.AsyncClient(timeout=120.0, trust_env=trust_env) as client:
-        generator = OpenAICompletionGenerator(
+    base_urls = resolve_base_urls(args)
+    trust_env = should_trust_env(base_urls)
+    limits = httpx.Limits(
+        max_connections=max(64, concurrency * 4),
+        max_keepalive_connections=max(32, concurrency * 2),
+    )
+    async with httpx.AsyncClient(
+        timeout=300.0, limits=limits, trust_env=trust_env
+    ) as client:
+        generators = build_completion_generators(
             client,
             tokenizer,
             model=args.model or args.checkpoint,
-            base_url=base_url,
+            base_urls=base_urls,
             api_key=args.api_key
             or os.getenv("VLLM_API_KEY")
             or os.getenv("OPENAI_API_KEY"),
             return_token_ids=args.return_token_ids,
         )
-        return await evaluate_appworld(tokenizer, generator, **options)
+        return await evaluate_appworld(tokenizer, generators=generators, **options)
 
 
 def _holdout_drift(args):
@@ -142,9 +179,13 @@ def _holdout_drift(args):
 
 def _single_turn_commands(args):
     api_base = None
-    if args.base_url:
+    explicit_urls = _parse_csv(args.base_urls) or _parse_csv(args.base_url)
+    if explicit_urls:
         api_base = (
-            args.base_url.rstrip("/").removesuffix("/completions").removesuffix("/chat")
+            explicit_urls[0]
+            .rstrip("/")
+            .removesuffix("/completions")
+            .removesuffix("/chat")
         )
         if not api_base.endswith("/v1"):
             api_base += "/v1"
@@ -161,7 +202,7 @@ def _single_turn_commands(args):
     }
 
 
-def main() -> None:
+def build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument(
         "--checkpoint",
@@ -199,8 +240,18 @@ def main() -> None:
         help="Disable writing rollouts.jsonl.gz and bad_cases.jsonl under --output-dir.",
     )
     parser.add_argument(
+        "--base-urls",
+        help="Comma-separated vLLM completion endpoints for multi-GPU sticky-per-trajectory eval (or set VLLM_BASE_URLS).",
+    )
+    parser.add_argument(
         "--base-url",
-        help="vLLM completion endpoint (default: http://localhost:8000/v1).",
+        help="Single vLLM completion endpoint (default: http://localhost:8000/v1).",
+    )
+    parser.add_argument(
+        "--concurrency",
+        type=int,
+        default=None,
+        help="Max concurrent evaluation rollouts (default: number of remote sandbox URLs if >1, else 1).",
     )
     parser.add_argument("--api-key", help="Defaults to VLLM_API_KEY or OPENAI_API_KEY.")
     parser.add_argument(
@@ -232,7 +283,14 @@ def main() -> None:
         action="store_true",
         help="Write and print EvalScope and lm-eval command argument lists.",
     )
-    args = parser.parse_args()
+    return parser
+
+
+def main(argv: Sequence[str] | None = None) -> None:
+    parser = build_parser()
+    args = parser.parse_args(argv)
+    if args.concurrency is not None and args.concurrency < 1:
+        parser.error("--concurrency must be at least 1.")
     if bool(args.init_model) != bool(args.holdout_replay_jsonl):
         parser.error(
             "--init-model and --holdout-replay-jsonl must be supplied together."

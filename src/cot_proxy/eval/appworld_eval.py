@@ -1,10 +1,13 @@
 """Run AppWorld evaluation with the same token history as training rollouts."""
 
+import asyncio
 from collections import defaultdict
-from collections.abc import Awaitable, Callable, Mapping, Sequence
+from collections.abc import AsyncIterator, Awaitable, Callable, Mapping, Sequence
+from contextlib import asynccontextmanager
 from pathlib import Path
 from tempfile import NamedTemporaryFile
-from typing import Any, Protocol
+from typing import Any, Generic, Protocol, TypeVar
+from urllib.parse import urlsplit
 
 import httpx
 
@@ -83,6 +86,85 @@ class _CallableGenerator:
         self.generate = generate
 
 
+_LOOPBACK_HOSTS = frozenset({"127.0.0.1", "localhost", "::1"})
+_T = TypeVar("_T")
+
+
+def should_trust_env(urls: Sequence[str]) -> bool:
+    """Return False when every target URL points to a loopback interface."""
+    cleaned = [url.strip() for url in urls if url and url.strip()]
+    if not cleaned:
+        return True
+    return not all(urlsplit(url).hostname in _LOOPBACK_HOSTS for url in cleaned)
+
+
+def build_completion_generators(
+    client: httpx.AsyncClient,
+    tokenizer: Any,
+    *,
+    model: str,
+    base_urls: Sequence[str],
+    api_key: str | None = None,
+    return_token_ids: bool = False,
+) -> list[OpenAICompletionGenerator]:
+    """Create one OpenAICompletionGenerator per vLLM completion endpoint."""
+    cleaned = [url.strip() for url in base_urls if url and url.strip()]
+    if not cleaned:
+        raise ValueError("At least one completion base_url is required")
+    return [
+        OpenAICompletionGenerator(
+            client,
+            tokenizer,
+            model=model,
+            base_url=url,
+            api_key=api_key,
+            return_token_ids=return_token_ids,
+        )
+        for url in cleaned
+    ]
+
+
+class StickyEndpointPool(Generic[_T]):
+    """Assign each rollout to the least-loaded endpoint for all of its turns.
+
+    Bounding total concurrency via an ``asyncio.Semaphore`` while selecting the
+    endpoint with the fewest in-flight rollouts (breaking ties by total
+    assignments for balanced round-robin) ensures:
+    - every turn of a trajectory stays pinned to the same GPU / vLLM KV cache;
+    - fast-finishing trajectories immediately free capacity for the next task.
+    """
+
+    def __init__(self, items: Sequence[_T], *, concurrency: int) -> None:
+        if not items:
+            raise ValueError("StickyEndpointPool requires at least one item")
+        if concurrency < 1:
+            raise ValueError("concurrency must be at least 1")
+        self._items = list(items)
+        self._semaphore = asyncio.Semaphore(concurrency)
+        self._in_flight = [0] * len(self._items)
+        self._assigned = [0] * len(self._items)
+
+    @asynccontextmanager
+    async def acquire(self) -> AsyncIterator[_T]:
+        async with self._semaphore:
+            idx = min(
+                range(len(self._items)),
+                key=lambda i: (self._in_flight[i], self._assigned[i], i),
+            )
+            self._in_flight[idx] += 1
+            self._assigned[idx] += 1
+            try:
+                yield self._items[idx]
+            finally:
+                self._in_flight[idx] -= 1
+
+
+def _normalize_generator(
+    gen: Generator | Callable[..., Awaitable[TokenGeneration]],
+) -> Generator:
+    return gen if hasattr(gen, "generate") else _CallableGenerator(gen)
+
+
 def summarize_appworld_results(
     results: Sequence[EvalTaskResult],
     *,
@@ -158,8 +240,11 @@ def write_appworld_report(summary: EvalSummary, output_dir: str | Path) -> None:
 
 async def evaluate_appworld(
     tokenizer: Any,
-    generator: Generator | Callable[..., Awaitable[TokenGeneration]],
+    generator: Generator | Callable[..., Awaitable[TokenGeneration]] | None = None,
     *,
+    generators: Sequence[Generator | Callable[..., Awaitable[TokenGeneration]]]
+    | None = None,
+    concurrency: int = 1,
     checkpoint: str,
     split: str = "test_normal",
     task_ids: Sequence[str] | None = None,
@@ -180,6 +265,18 @@ async def evaluate_appworld(
     save_rollouts: bool = True,
 ) -> EvalSummary:
     """Evaluate one rollout per task on an SDK split or an explicit task list."""
+    if concurrency < 1:
+        raise ValueError("concurrency must be at least 1")
+    if generator is not None and generators is not None:
+        raise ValueError("Pass either generator or generators, not both")
+    if generators is not None:
+        normalized_generators = [_normalize_generator(g) for g in generators]
+    elif generator is not None:
+        normalized_generators = [_normalize_generator(generator)]
+    else:
+        raise ValueError("At least one generator must be provided")
+    if not normalized_generators:
+        raise ValueError("At least one generator must be provided")
     if limit is not None and limit < 0:
         raise ValueError("limit must be nonnegative")
     selected = (
@@ -189,36 +286,67 @@ async def evaluate_appworld(
     )
     if len(set(selected)) != len(selected):
         raise ValueError("AppWorld evaluation task IDs must be unique")
-    rollout_traces: list[dict[str, Any]] = []
     capture_traces = output_dir is not None and save_rollouts
-    loop = AppWorldAgentLoop(
-        tokenizer=tokenizer,
-        server_manager=generator
-        if hasattr(generator, "generate")
-        else _CallableGenerator(generator),
-        max_turns=max_turns,
-        max_response_tokens_per_turn=max_response_tokens_per_turn,
-        max_total_tokens=max_total_tokens,
-        enable_thinking=enable_thinking,
-        prefill_think_start=prefill_think_start,
-        include_fewshot=include_fewshot,
-        experiment_prefix="eval_rollout",
-        experiment_root=experiment_root,
-        use_mock=use_mock,
-        env_factory=env_factory,
-        remote_environment_urls=remote_environment_urls,
-        on_rollout=rollout_traces.append if capture_traces else None,
-    )
+    selected_set = set(selected)
+    trace_by_task: dict[str, dict[str, Any]] = {}
+    extra_traces: list[dict[str, Any]] = []
+
+    def _record_trace(trace: dict[str, Any]) -> None:
+        tid = str(trace.get("task_id", ""))
+        if tid in selected_set and tid not in trace_by_task:
+            trace_by_task[tid] = trace
+        else:
+            extra_traces.append(trace)
+
+    loops = [
+        AppWorldAgentLoop(
+            tokenizer=tokenizer,
+            server_manager=server,
+            max_turns=max_turns,
+            max_response_tokens_per_turn=max_response_tokens_per_turn,
+            max_total_tokens=max_total_tokens,
+            enable_thinking=enable_thinking,
+            prefill_think_start=prefill_think_start,
+            include_fewshot=include_fewshot,
+            experiment_prefix="eval_rollout",
+            experiment_root=experiment_root,
+            use_mock=use_mock,
+            env_factory=env_factory,
+            remote_environment_urls=remote_environment_urls,
+            on_rollout=_record_trace if capture_traces else None,
+        )
+        for server in normalized_generators
+    ]
     params = {"temperature": 0.6, "top_p": 0.95}
     if sampling_params is not None:
         params.update(sampling_params)
-    results = []
-    think_block_counts = {}
-    for task_id in selected:
-        scenario_id = (scenario_ids or {}).get(task_id)
-        output = await loop.run(params, task_id=task_id, scenario_id=scenario_id)
-        results.append(EvalTaskResult.model_validate(output.extra_fields))
-        think_block_counts[task_id] = output.extra_fields["num_think_blocks"]
+    results: list[EvalTaskResult] = []
+    think_block_counts: dict[str, int] = {}
+    if concurrency == 1 and len(loops) == 1:
+        loop = loops[0]
+        for task_id in selected:
+            scenario_id = (scenario_ids or {}).get(task_id)
+            output = await loop.run(params, task_id=task_id, scenario_id=scenario_id)
+            results.append(EvalTaskResult.model_validate(output.extra_fields))
+            think_block_counts[task_id] = output.extra_fields["num_think_blocks"]
+    else:
+        pool = StickyEndpointPool(loops, concurrency=concurrency)
+
+        async def _eval_one(task_id: str) -> tuple[EvalTaskResult, int]:
+            scenario_id = (scenario_ids or {}).get(task_id)
+            async with pool.acquire() as loop:
+                output = await loop.run(
+                    params, task_id=task_id, scenario_id=scenario_id
+                )
+            return (
+                EvalTaskResult.model_validate(output.extra_fields),
+                int(output.extra_fields["num_think_blocks"]),
+            )
+
+        pairs = await asyncio.gather(*(_eval_one(task_id) for task_id in selected))
+        for task_id, (task_result, block_count) in zip(selected, pairs):
+            results.append(task_result)
+            think_block_counts[task_id] = block_count
 
     summary = summarize_appworld_results(
         results,
@@ -229,8 +357,13 @@ async def evaluate_appworld(
     if output_dir is not None:
         write_appworld_report(summary, output_dir)
         if capture_traces:
+            ordered_traces = [
+                trace_by_task[task_id]
+                for task_id in selected
+                if task_id in trace_by_task
+            ] + extra_traces
             out = Path(output_dir)
-            write_jsonl(out / "rollouts.jsonl.gz", rollout_traces)
-            bad_cases = [t for t in rollout_traces if float(t.get("tgc", 0.0)) < 1.0]
+            write_jsonl(out / "rollouts.jsonl.gz", ordered_traces)
+            bad_cases = [t for t in ordered_traces if float(t.get("tgc", 0.0)) < 1.0]
             write_jsonl(out / "bad_cases.jsonl", bad_cases)
     return summary
