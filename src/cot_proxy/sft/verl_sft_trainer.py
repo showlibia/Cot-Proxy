@@ -74,11 +74,16 @@ class CoTProxySFTConfig(BaseModel):
     kl_chunk_size: int = Field(default=512, gt=0)
     kl_loss_weight: float = Field(default=1.0, ge=0.0)
     learning_rate: float = Field(default=0.00003, gt=0.0)
+    lr_scheduler_type: Literal["constant_with_warmup", "cosine"] = (
+        "constant_with_warmup"
+    )
+    warmup_steps: int | None = Field(default=2, ge=0)
     max_grad_norm: float = Field(default=1.0, gt=0.0)
     seed: int = 42
     teacher_jsonl_path: Path = Path("data/teacher/appworld_train.jsonl")
     replay_jsonl_path: Path = Path("data/replay/train.jsonl")
     checkpoint_root: Path = Path("checkpoints/sft")
+    save_adapter_every_epoch: bool = True
     logger: list[str] = Field(default_factory=lambda: ["console", "jsonl", "swanlab"])
     project_name: str = "cot-proxy-appworld"
     experiment_name: str | None = None
@@ -144,6 +149,43 @@ def _supervised_counts(batch: Mapping[str, Tensor]) -> Tensor:
     valid = batch["labels"][:, 1:] != -100
     replay = batch["is_replay"][:, None]
     return torch.stack(((valid & ~replay).sum(), (valid & replay).sum()))
+
+
+def _build_lr_scheduler(
+    optimizer: torch.optim.Optimizer,
+    *,
+    lr_scheduler_type: Literal["constant_with_warmup", "cosine"],
+    warmup_steps: int | None,
+    total_steps: int,
+) -> torch.optim.lr_scheduler.LRScheduler:
+    if lr_scheduler_type == "constant_with_warmup":
+        num_warmup_steps = warmup_steps if warmup_steps is not None else 2
+        try:
+            from transformers import get_constant_schedule_with_warmup
+        except ImportError:
+            return torch.optim.lr_scheduler.LambdaLR(
+                optimizer,
+                lambda step: (
+                    float(step) / float(max(1, num_warmup_steps))
+                    if step < num_warmup_steps
+                    else 1.0
+                ),
+            )
+        return get_constant_schedule_with_warmup(
+            optimizer, num_warmup_steps=num_warmup_steps
+        )
+    if lr_scheduler_type == "cosine":
+        from verl.utils.torch_functional import get_cosine_schedule_with_warmup
+
+        num_warmup_steps = (
+            warmup_steps if warmup_steps is not None else int(0.1 * total_steps)
+        )
+        return get_cosine_schedule_with_warmup(
+            optimizer,
+            num_warmup_steps=num_warmup_steps,
+            num_training_steps=total_steps,
+        )
+    raise ValueError(f"Unsupported lr_scheduler_type: {lr_scheduler_type!r}")
 
 
 class CoTProxyFSDPSFTTrainer(FSDPSFTTrainer):
@@ -235,7 +277,6 @@ class CoTProxyFSDPSFTTrainer(FSDPSFTTrainer):
             init_fn,
         )
         from verl.utils.torch_dtypes import PrecisionType
-        from verl.utils.torch_functional import get_cosine_schedule_with_warmup
 
         config = self.config.cot_proxy
         dtype = PrecisionType.to_dtype(config.fsdp.model_dtype)
@@ -317,10 +358,11 @@ class CoTProxyFSDPSFTTrainer(FSDPSFTTrainer):
         )
         self.steps_per_epoch = len(self.train_dataloader)
         self.total_steps = self.steps_per_epoch * config.epochs
-        self.lr_scheduler = get_cosine_schedule_with_warmup(
+        self.lr_scheduler = _build_lr_scheduler(
             self.optimizer,
-            num_warmup_steps=int(0.1 * self.total_steps),
-            num_training_steps=self.total_steps,
+            lr_scheduler_type=config.lr_scheduler_type,
+            warmup_steps=config.warmup_steps,
+            total_steps=self.total_steps,
         )
 
     def _compute_loss_and_backward(
@@ -459,11 +501,27 @@ class CoTProxyFSDPSFTTrainer(FSDPSFTTrainer):
                     if name != "step" and isinstance(value, Tensor):
                         state[name] = value.to("cpu")
 
-    def fit(self) -> Path:
+    def _export_adapter(self, adapter_path: Path) -> Path:
         from torch.distributed.checkpoint.state_dict import (
             StateDictOptions,
             get_model_state_dict,
         )
+
+        adapter_state = get_model_state_dict(
+            self.fsdp_model,
+            options=StateDictOptions(
+                full_state_dict=True, cpu_offload=True, ignore_frozen_params=True
+            ),
+        )
+        if dist.get_rank() == 0:
+            self.model.save_pretrained(
+                adapter_path, state_dict=adapter_state, save_embedding_layers=False
+            )
+            self.tokenizer.save_pretrained(adapter_path)
+        dist.barrier()
+        return adapter_path
+
+    def fit(self) -> Path:
         from tqdm import tqdm
 
         rank = dist.get_rank()
@@ -507,20 +565,11 @@ class CoTProxyFSDPSFTTrainer(FSDPSFTTrainer):
                                 step=global_step,
                             )
                 self.save_checkpoint(step=(epoch + 1) * self.steps_per_epoch)
+                if config.save_adapter_every_epoch:
+                    self._export_adapter(checkpoint_dir / f"adapter_epoch_{epoch + 1}")
 
             adapter_path = checkpoint_dir / "adapter"
-            adapter_state = get_model_state_dict(
-                self.fsdp_model,
-                options=StateDictOptions(
-                    full_state_dict=True, cpu_offload=True, ignore_frozen_params=True
-                ),
-            )
-            if rank == 0:
-                self.model.save_pretrained(
-                    adapter_path, state_dict=adapter_state, save_embedding_layers=False
-                )
-                self.tokenizer.save_pretrained(adapter_path)
-            dist.barrier()
+            self._export_adapter(adapter_path)
             return adapter_path
         finally:
             if tracker is not None:

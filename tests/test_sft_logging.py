@@ -6,6 +6,7 @@ from types import ModuleType, SimpleNamespace
 
 import pytest
 import torch
+from pydantic import ValidationError
 from torch import nn
 
 from cot_proxy.sft.tracking import (
@@ -14,7 +15,11 @@ from cot_proxy.sft.tracking import (
     parse_logger_backends,
     resolve_tracking_options,
 )
-from cot_proxy.sft.verl_sft_trainer import CoTProxyFSDPSFTTrainer, CoTProxySFTConfig
+from cot_proxy.sft.verl_sft_trainer import (
+    CoTProxyFSDPSFTTrainer,
+    CoTProxySFTConfig,
+    _build_lr_scheduler,
+)
 
 
 def _make_fake_swanlab():
@@ -421,3 +426,219 @@ def test_fit_logs_on_rank0_only_and_finishes_on_error(tmp_path, monkeypatch):
     with pytest.raises(RuntimeError, match="boom"):
         err_trainer.fit()
     assert events["finish"] == 2
+
+
+def test_sft_config_defaults_and_yaml_scheduler_and_adapter_export():
+    default_cfg = CoTProxySFTConfig()
+    assert default_cfg.save_adapter_every_epoch is True
+    assert default_cfg.lr_scheduler_type == "constant_with_warmup"
+    assert default_cfg.warmup_steps == 2
+
+    root = Path(__file__).resolve().parents[1]
+    yaml_cfg = CoTProxySFTConfig.from_yaml(root / "configs" / "sft_cot_proxy.yaml")
+    assert yaml_cfg.save_adapter_every_epoch is True
+    assert yaml_cfg.lr_scheduler_type == "constant_with_warmup"
+    assert yaml_cfg.warmup_steps == 2
+
+    none_warmup_cfg = CoTProxySFTConfig(
+        lr_scheduler_type="cosine", warmup_steps=None, save_adapter_every_epoch=False
+    )
+    assert none_warmup_cfg.warmup_steps is None
+    assert none_warmup_cfg.lr_scheduler_type == "cosine"
+    assert none_warmup_cfg.save_adapter_every_epoch is False
+
+    with pytest.raises(ValidationError):
+        CoTProxySFTConfig(lr_scheduler_type="linear")  # type: ignore[arg-type]
+
+    with pytest.raises(ValidationError):
+        CoTProxySFTConfig(warmup_steps=-1)
+
+
+def test_fit_exports_per_epoch_adapters_and_final_adapter(tmp_path, monkeypatch):
+    import torch.distributed.checkpoint.state_dict as sd_mod
+
+    state_dict_calls: list[object] = []
+    barrier_calls = 0
+
+    def fake_get_model_state_dict(model, options):
+        state_dict_calls.append(options)
+        return {"lora_a": torch.tensor([1.0])}
+
+    def fake_barrier():
+        nonlocal barrier_calls
+        barrier_calls += 1
+
+    monkeypatch.setattr(sd_mod, "get_model_state_dict", fake_get_model_state_dict)
+    monkeypatch.setattr(torch.distributed, "barrier", fake_barrier)
+
+    class _DummySampler:
+        def set_epoch(self, epoch):
+            self.epoch = epoch
+
+    def _run_fit(ckpt_dir: Path, *, rank: int, save_adapter_every_epoch: bool):
+        monkeypatch.setattr(torch.distributed, "get_rank", lambda: rank)
+        events: list[tuple[str, object]] = []
+
+        class _RecordingSaveable:
+            def __init__(self, kind: str):
+                self.kind = kind
+
+            def save_pretrained(self, path, **kwargs):
+                Path(path).mkdir(parents=True, exist_ok=True)
+                events.append((self.kind, Path(path)))
+
+        trainer = CoTProxyFSDPSFTTrainer.__new__(CoTProxyFSDPSFTTrainer)
+        trainer.config = SimpleNamespace(
+            cot_proxy=CoTProxySFTConfig(
+                epochs=3,
+                save_adapter_every_epoch=save_adapter_every_epoch,
+                logger=["jsonl"],
+            ),
+            trainer=SimpleNamespace(default_local_dir=str(ckpt_dir)),
+        )
+        trainer.resume_global_step = 0
+        trainer.steps_per_epoch = 2
+        trainer.train_sampler = _DummySampler()
+        trainer.train_dataloader = ["b1", "b2"]
+        trainer.fsdp_model = object()
+        trainer.model = _RecordingSaveable("model")
+        trainer.tokenizer = _RecordingSaveable("tokenizer")
+        trainer.save_checkpoint = lambda step: events.append(("ckpt", step))
+        trainer.training_step = lambda batch: {
+            "loss": 0.5,
+            "teacher_ce": 0.4,
+            "replay_kl": 0.1,
+            "grad_norm": 0.3,
+            "lr": 3e-5,
+            "step_skipped": 0,
+        }
+        adapter_path = trainer.fit()
+        return adapter_path, events
+
+    # Enabled: saves checkpoint then exports adapter_epoch_{1,2,3}, plus final adapter.
+    dir_enabled = tmp_path / "enabled"
+    adapter_path, events = _run_fit(dir_enabled, rank=0, save_adapter_every_epoch=True)
+    assert adapter_path == dir_enabled / "adapter"
+    assert events == [
+        ("ckpt", 2),
+        ("model", dir_enabled / "adapter_epoch_1"),
+        ("tokenizer", dir_enabled / "adapter_epoch_1"),
+        ("ckpt", 4),
+        ("model", dir_enabled / "adapter_epoch_2"),
+        ("tokenizer", dir_enabled / "adapter_epoch_2"),
+        ("ckpt", 6),
+        ("model", dir_enabled / "adapter_epoch_3"),
+        ("tokenizer", dir_enabled / "adapter_epoch_3"),
+        ("model", dir_enabled / "adapter"),
+        ("tokenizer", dir_enabled / "adapter"),
+    ]
+    assert len(state_dict_calls) == 4
+    assert barrier_calls == 4
+    for options in state_dict_calls:
+        assert options.full_state_dict is True
+        assert options.cpu_offload is True
+        assert options.ignore_frozen_params is True
+
+    # Disabled: only exports final adapter.
+    state_dict_calls.clear()
+    barrier_calls = 0
+    dir_disabled = tmp_path / "disabled"
+    adapter_path, events = _run_fit(
+        dir_disabled, rank=0, save_adapter_every_epoch=False
+    )
+    assert adapter_path == dir_disabled / "adapter"
+    assert events == [
+        ("ckpt", 2),
+        ("ckpt", 4),
+        ("ckpt", 6),
+        ("model", dir_disabled / "adapter"),
+        ("tokenizer", dir_disabled / "adapter"),
+    ]
+    assert len(state_dict_calls) == 1
+    assert barrier_calls == 1
+
+    # Non-zero rank participates in collective state_dict + barrier without writing files.
+    state_dict_calls.clear()
+    barrier_calls = 0
+    dir_rank1 = tmp_path / "rank1"
+    adapter_path, events = _run_fit(dir_rank1, rank=1, save_adapter_every_epoch=True)
+    assert adapter_path == dir_rank1 / "adapter"
+    assert events == [("ckpt", 2), ("ckpt", 4), ("ckpt", 6)]
+    assert len(state_dict_calls) == 4
+    assert barrier_calls == 4
+
+
+def test_constant_with_warmup_and_cosine_lr_schedulers(monkeypatch):
+    def _collect_lrs(
+        *,
+        lr_scheduler_type: str,
+        warmup_steps: int | None,
+        total_steps: int,
+        num_steps: int,
+    ) -> list[float]:
+        param = nn.Parameter(torch.zeros(1))
+        optimizer = torch.optim.SGD([param], lr=3e-5)
+        scheduler = _build_lr_scheduler(
+            optimizer,
+            lr_scheduler_type=lr_scheduler_type,  # type: ignore[arg-type]
+            warmup_steps=warmup_steps,
+            total_steps=total_steps,
+        )
+        lrs: list[float] = []
+        for _ in range(num_steps):
+            lrs.append(float(optimizer.param_groups[0]["lr"]))
+            optimizer.step()
+            scheduler.step()
+        return lrs
+
+    lrs = _collect_lrs(
+        lr_scheduler_type="constant_with_warmup",
+        warmup_steps=2,
+        total_steps=60,
+        num_steps=8,
+    )
+    assert lrs[0] == pytest.approx(0.0)
+    assert lrs[1] == pytest.approx(1.5e-5)
+    assert all(lr == pytest.approx(3e-5) for lr in lrs[2:])
+
+    # Default warmup_steps=None uses 2 warmup steps and never decays past total_steps.
+    lrs_default = _collect_lrs(
+        lr_scheduler_type="constant_with_warmup",
+        warmup_steps=None,
+        total_steps=4,
+        num_steps=8,
+    )
+    assert lrs_default == pytest.approx(lrs)
+
+    # Fallback LambdaLR when transformers is unavailable matches exact schedule.
+    monkeypatch.setitem(sys.modules, "transformers", None)
+    lrs_fallback = _collect_lrs(
+        lr_scheduler_type="constant_with_warmup",
+        warmup_steps=2,
+        total_steps=60,
+        num_steps=8,
+    )
+    assert lrs_fallback == pytest.approx(lrs)
+
+    # Cosine branch forwards warmup_steps (or 10% of total_steps when None) to veRL.
+    cosine_calls: list[tuple[int, int]] = []
+    fake_verl = ModuleType("verl")
+    fake_utils = ModuleType("verl.utils")
+    fake_tf = ModuleType("verl.utils.torch_functional")
+
+    def fake_cosine(optimizer, num_warmup_steps, num_training_steps):
+        cosine_calls.append((num_warmup_steps, num_training_steps))
+        return torch.optim.lr_scheduler.LambdaLR(optimizer, lambda step: 1.0)
+
+    fake_tf.get_cosine_schedule_with_warmup = fake_cosine  # type: ignore[attr-defined]
+    monkeypatch.setitem(sys.modules, "verl", fake_verl)
+    monkeypatch.setitem(sys.modules, "verl.utils", fake_utils)
+    monkeypatch.setitem(sys.modules, "verl.utils.torch_functional", fake_tf)
+
+    _collect_lrs(
+        lr_scheduler_type="cosine", warmup_steps=5, total_steps=100, num_steps=2
+    )
+    _collect_lrs(
+        lr_scheduler_type="cosine", warmup_steps=None, total_steps=100, num_steps=2
+    )
+    assert cosine_calls == [(5, 100), (10, 100)]
