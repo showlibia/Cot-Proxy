@@ -331,6 +331,8 @@ class CoTProxyFSDPSFTTrainer(FSDPSFTTrainer):
             )
 
         if config.fsdp.strategy == "fsdp2":
+            from torch.distributed.fsdp import fully_shard
+
             offload = CPUOffloadPolicy() if config.fsdp.param_offload else None
             fsdp_kwargs = {
                 "mesh": self.device_mesh,
@@ -342,6 +344,21 @@ class CoTProxyFSDPSFTTrainer(FSDPSFTTrainer):
             if offload is not None:
                 fsdp_kwargs["offload_policy"] = offload
             full_state = self.model.state_dict() if dist.get_rank() == 0 else {}
+            # Shard fp32 LoRA leaves separately so FSDP2 does not cast fp32
+            # adapter gradients down to the frozen bf16 base param_dtype.
+            lora_fsdp_kwargs = {
+                **fsdp_kwargs,
+                "mp_policy": MixedPrecisionPolicy(
+                    param_dtype=None, reduce_dtype=torch.float32
+                ),
+            }
+            for module in self.model.modules():
+                local_params = list(module.parameters(recurse=False))
+                if local_params and all(
+                    p.requires_grad and p.dtype == torch.float32
+                    for p in local_params
+                ):
+                    fully_shard(module, **lora_fsdp_kwargs)
             apply_fsdp2(self.model, fsdp_kwargs, {})
             fsdp2_load_full_state_dict(
                 self.model, full_state, self.device_mesh, offload
