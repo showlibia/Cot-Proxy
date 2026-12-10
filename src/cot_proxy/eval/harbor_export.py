@@ -32,7 +32,64 @@ def _component(value: str) -> str:
     return "_" + name if PureWindowsPath(name).is_reserved() else name
 
 
-def _trajectory(row: dict, teacher: bool, agent: dict, trial_id: str) -> dict:
+_GENERIC_MODEL_PATH_SEGMENTS = frozenset({"checkpoints", "cot_proxy"})
+_WINDOWS_DRIVE_RE = re.compile(r"^[A-Za-z]:[\\/]")
+_WINDOWS_DRIVE_SEG_RE = re.compile(r"^[A-Za-z]:$")
+
+
+def _display_model_name(model: str | None) -> str | None:
+    if model is None:
+        return None
+    raw = model.strip()
+    if not raw:
+        return None
+    segments = [p for p in re.split(r"[\\/]+", raw) if p and p != "."]
+    is_path = (
+        raw.startswith(("/", "\\", "~", "./", "../", ".\\", "..\\"))
+        or bool(_WINDOWS_DRIVE_RE.match(raw))
+        or len(segments) >= 3
+    )
+    if not is_path:
+        return raw
+    path_parts = [
+        seg
+        for seg in segments
+        if seg not in ("~", "..") and not _WINDOWS_DRIVE_SEG_RE.match(seg)
+    ]
+    if not path_parts:
+        return raw
+    meaningful = [
+        seg for seg in path_parts if seg.lower() not in _GENERIC_MODEL_PATH_SEGMENTS
+    ]
+    chosen = meaningful[-2:] if meaningful else path_parts[-2:]
+    return "/".join(chosen)
+
+
+def _student_step_message(turn: dict) -> str:
+    if turn.get("unclosed_think"):
+        think = turn.get("think") or ""
+        if "```" in think:
+            return (
+                "[unclosed_think] Missing </think> before <|im_end|> "
+                "(fenced Python block found inside unclosed <think>; not executed)"
+            )
+        return (
+            "[unclosed_think] Missing </think> before <|im_end|> "
+            "(no Python action executed)"
+        )
+    if turn.get("format_error"):
+        return "[format_error] No fenced Python action block found; no action executed"
+    return ""
+
+
+def _trajectory(
+    row: dict,
+    teacher: bool,
+    agent: dict,
+    trial_id: str,
+    *,
+    model_path: str | None = None,
+) -> dict:
     turns = row.get("turns") or []
     steps: list[dict[str, Any]] = []
     initial = row.get("initial_observation")
@@ -49,7 +106,9 @@ def _trajectory(row: dict, teacher: bool, agent: dict, trial_id: str) -> dict:
         step = {
             "step_id": step_id,
             "source": "agent",
-            "message": turn.get("raw_response", "") if teacher else "",
+            "message": (
+                turn.get("raw_response", "") if teacher else _student_step_message(turn)
+            ),
             "reasoning_content": turn.get("reasoning_summary" if teacher else "think"),
             "extra": {
                 k: turn[k]
@@ -129,6 +188,8 @@ def _trajectory(row: dict, teacher: bool, agent: dict, trial_id: str) -> dict:
         stop_reason=row.get("stop_reason"),
         summary_tag_leaked=row.get("summary_tag_leaked"),
     )
+    if model_path:
+        extra["model_path"] = model_path
     return {
         "schema_version": "ATIF-v1.8",
         "session_id": trial_id,
@@ -155,13 +216,16 @@ def _write_trial(
         "env_output" in t for t in row.get("turns") or ()
     )
     role = "cot-proxy-teacher" if teacher else "cot-proxy-student"
-    model = (
+    raw_model = (
         row.get("teacher_model")
         if teacher
         else row.get("model_name") or row.get("checkpoint") or model_name
     )
+    model = _display_model_name(raw_model)
+    raw_model_str = raw_model.strip() if isinstance(raw_model, str) else None
+    model_path = raw_model_str if raw_model_str and raw_model_str != model else None
     agent = {"name": role, "model_name": model or None}
-    trajectory = _trajectory(row, teacher, agent, trial_id)
+    trajectory = _trajectory(row, teacher, agent, trial_id, model_path=model_path)
     _write(trial / "agent/trajectory.json", trajectory)
 
     # AppWorld traces identify tasks by ID, without a Harbor task package.

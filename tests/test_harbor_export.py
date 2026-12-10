@@ -7,6 +7,7 @@ from pathlib import Path
 import pytest
 
 from cot_proxy.eval import export_harbor_job
+from cot_proxy.eval.harbor_export import _display_model_name
 from cot_proxy.schemas import TrajectoryRecord, read_jsonl, write_jsonl
 
 
@@ -104,6 +105,7 @@ def test_student_job(tmp_path):
     assert first == {"step_id": 1, "source": "user", "message": "Find the answer"}
     for step_id, action in enumerate(actions, 2):
         assert action["step_id"] == step_id and action["source"] == "agent"
+        assert action["message"] == ""
         assert action["reasoning_content"] == "Inspect this task."
         (call,) = action["tool_calls"]
         assert (call["function_name"], call["arguments"]) == (
@@ -238,3 +240,157 @@ def test_mock_eval_cli(tmp_path):
     trajectory = load(result.parent / "agent/trajectory.json")
     assert trajectory["agent"]["model_name"] == "test-model"
     assert trajectory["steps"][-1]["reasoning_content"] == row["turns"][-1]["think"]
+
+
+def test_abnormal_student_turn_banners(tmp_path):
+    think_with_fence = "Need to call API.\n```python\nprint(apis.gmail.show_profile())\n```"
+    think_plain = "Still planning the next step..."
+    row = {
+        "task_id": "task_abnormal",
+        "tgc": 0,
+        "sgc": 0,
+        "num_turns": 4,
+        "turns": [
+            {
+                "turn_idx": 0,
+                "think": "Normal step",
+                "code": "print(1)",
+                "observation": "1",
+                "unclosed_think": False,
+                "format_error": False,
+            },
+            {
+                "turn_idx": 1,
+                "think": think_with_fence,
+                "code": "",
+                "observation": "No code executed",
+                "unclosed_think": True,
+                "format_error": True,
+            },
+            {
+                "turn_idx": 2,
+                "think": think_plain,
+                "code": "",
+                "observation": "No code executed",
+                "unclosed_think": True,
+                "format_error": False,
+            },
+            {
+                "turn_idx": 3,
+                "think": "Forgot code fence",
+                "code": "",
+                "observation": "Missing code",
+                "unclosed_think": False,
+                "format_error": True,
+            },
+        ],
+    }
+    job = Path(export_harbor_job([row], tmp_path, "abnormal")["job_dir"])
+    trajectory = load(job / "task_abnormal__r0/agent/trajectory.json")
+    normal, unclosed_fenced, unclosed_plain, format_err = trajectory["steps"]
+
+    assert normal["message"] == ""
+    assert normal["reasoning_content"] == "Normal step"
+
+    assert unclosed_fenced["message"] == (
+        "[unclosed_think] Missing </think> before <|im_end|> "
+        "(fenced Python block found inside unclosed <think>; not executed)"
+    )
+    assert unclosed_fenced["reasoning_content"] == think_with_fence
+    assert unclosed_fenced["extra"]["unclosed_think"] is True
+    assert unclosed_fenced["extra"]["format_error"] is True
+
+    assert unclosed_plain["message"] == (
+        "[unclosed_think] Missing </think> before <|im_end|> "
+        "(no Python action executed)"
+    )
+    assert unclosed_plain["reasoning_content"] == think_plain
+    assert unclosed_plain["extra"]["unclosed_think"] is True
+
+    assert format_err["message"] == (
+        "[format_error] No fenced Python action block found; no action executed"
+    )
+    assert format_err["reasoning_content"] == "Forgot code fence"
+    assert format_err["extra"]["unclosed_think"] is False
+    assert format_err["extra"]["format_error"] is True
+
+
+def test_display_model_name_and_provenance(tmp_path):
+    assert _display_model_name(None) is None
+    assert _display_model_name("   ") is None
+    assert _display_model_name("Qwen/Qwen3-4B-Thinking-2507") == (
+        "Qwen/Qwen3-4B-Thinking-2507"
+    )
+    assert _display_model_name("test-model") == "test-model"
+    assert (
+        _display_model_name(
+            "/home/aiseon/storage1/wenbinxing/Cot-Proxy/checkpoints/sft_ep5/cot_proxy/merged_ep4"
+        )
+        == "sft_ep5/merged_ep4"
+    )
+    assert (
+        _display_model_name(
+            "/home/aiseon/storage1/wenbinxing/Cot-Proxy/checkpoints/sft/cot_proxy/merged"
+        )
+        == "sft/merged"
+    )
+    assert (
+        _display_model_name(r"C:\Users\alice\checkpoints\grpo_v2\cot_proxy\step_50")
+        == "grpo_v2/step_50"
+    )
+    assert _display_model_name("~/checkpoints/sft_ep5/merged_ep3") == "sft_ep5/merged_ep3"
+    assert _display_model_name("org/sub/model_v1") == "sub/model_v1"
+
+    full_path = "/home/aiseon/storage1/wenbinxing/Cot-Proxy/checkpoints/sft_ep5/cot_proxy/merged_ep4"
+    short_job = Path(
+        export_harbor_job(
+            student_rows()[:1], tmp_path, "ckpt-job", model_name=full_path
+        )["job_dir"]
+    )
+    cfg = load(short_job / "config.json")
+    assert cfg["agents"] == [
+        {"name": "cot-proxy-student", "model_name": "sft_ep5/merged_ep4"}
+    ]
+    tr = load(short_job / "task_1__r0/result.json")
+    traj = load(short_job / "task_1__r0/agent/trajectory.json")
+    assert tr["agent_info"]["model_info"] == {"name": "sft_ep5/merged_ep4"}
+    assert traj["agent"]["model_name"] == "sft_ep5/merged_ep4"
+    assert traj["extra"]["model_path"] == full_path
+    assert tr["agent_result"]["metadata"]["model_path"] == full_path
+
+    hf_job = Path(
+        export_harbor_job(
+            student_rows()[:1],
+            tmp_path,
+            "hf-job",
+            model_name="Qwen/Qwen3-4B-Thinking-2507",
+        )["job_dir"]
+    )
+    hf_tr = load(hf_job / "task_1__r0/result.json")
+    hf_traj = load(hf_job / "task_1__r0/agent/trajectory.json")
+    assert hf_traj["agent"]["model_name"] == "Qwen/Qwen3-4B-Thinking-2507"
+    assert "model_path" not in hf_traj["extra"]
+    assert "model_path" not in hf_tr["agent_result"]["metadata"]
+
+
+def test_audit_cli_harbor_model_name(tmp_path):
+    source = tmp_path / "rollouts.jsonl.gz"
+    write_jsonl(source, student_rows()[:1])
+    jobs = tmp_path / "jobs"
+    full_path = "/home/user/checkpoints/sft_ep5/cot_proxy/merged_ep5"
+    cli(
+        "08_analyze_bad_cases.py",
+        source,
+        "--output-report",
+        tmp_path / "audit.json",
+        "--export-harbor-dir",
+        jobs,
+        "--harbor-job-name",
+        "sft-ep5-val",
+        "--harbor-model-name",
+        full_path,
+    )
+    cfg = load(jobs / "sft-ep5-val/config.json")
+    assert cfg["agents"][0]["model_name"] == "sft_ep5/merged_ep5"
+    traj = load(jobs / "sft-ep5-val/task_1__r0/agent/trajectory.json")
+    assert traj["extra"]["model_path"] == full_path

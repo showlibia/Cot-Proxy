@@ -64,6 +64,10 @@ def build_parser() -> argparse.ArgumentParser:
         "--harbor-job-name", help="Name for the exported job (default: timestamped)."
     )
     parser.add_argument(
+        "--harbor-model-name",
+        help="Optional model name or checkpoint path for the exported Harbor job.",
+    )
+    parser.add_argument(
         "--harbor-triage-only",
         action="store_true",
         help="Export just the priority trajectories.",
@@ -74,9 +78,11 @@ def build_parser() -> argparse.ArgumentParser:
 def main(argv: Sequence[str] | None = None) -> None:
     parser = build_parser()
     args = parser.parse_args(argv)
-    if (args.harbor_triage_only or args.harbor_job_name) and not args.export_harbor_dir:
+    if (
+        args.harbor_triage_only or args.harbor_job_name or args.harbor_model_name
+    ) and not args.export_harbor_dir:
         parser.error(
-            "--harbor-triage-only and --harbor-job-name require --export-harbor-dir"
+            "--harbor-triage-only, --harbor-job-name, and --harbor-model-name require --export-harbor-dir"
         )
     records = [row for path in args.inputs for row in read_jsonl(path)]
     baseline_records = (
@@ -147,6 +153,7 @@ def main(argv: Sequence[str] | None = None) -> None:
             selected_traces if args.harbor_triage_only else records,
             args.export_harbor_dir,
             args.harbor_job_name,
+            model_name=args.harbor_model_name,
         )
         summary.update(
             harbor_job_dir=job["job_dir"], harbor_view_command=job["viewer_command"]
