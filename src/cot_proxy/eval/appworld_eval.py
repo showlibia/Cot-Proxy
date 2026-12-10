@@ -70,6 +70,8 @@ class OpenAICompletionGenerator:
         }
         if self.return_token_ids:
             payload["return_token_ids"] = True
+        else:
+            payload.setdefault("skip_special_tokens", False)
         response = await self.client.post(self.url, json=payload, headers=self.headers)
         response.raise_for_status()
         choice = response.json()["choices"][0]
@@ -171,6 +173,7 @@ def summarize_appworld_results(
     checkpoint: str,
     split: str,
     think_block_counts: Mapping[str, int] | None = None,
+    in_budget_flags: Mapping[str, bool] | None = None,
 ) -> EvalSummary:
     """Aggregate task success, scenario success, and closed think-block lengths."""
     scenarios: dict[str, list[bool]] = defaultdict(list)
@@ -186,6 +189,11 @@ def summarize_appworld_results(
     num_tasks = len(results)
     num_turns = sum(result.num_turns for result in results)
     num_think_blocks = sum(weights)
+    in_budget_count = (
+        sum(bool(in_budget_flags.get(result.task_id, True)) for result in results)
+        if in_budget_flags is not None
+        else num_tasks
+    )
     think_chars = sum(
         result.avg_think_chars * count for result, count in zip(results, weights)
     )
@@ -216,6 +224,7 @@ def summarize_appworld_results(
             "num_think_blocks": num_think_blocks,
             "num_scenarios": len(scenarios),
             "num_errors": sum(result.error is not None for result in results),
+            "in_budget_rate": in_budget_count / num_tasks if num_tasks else 0.0,
         },
     )
 
@@ -253,9 +262,11 @@ async def evaluate_appworld(
     max_turns: int = 50,
     max_response_tokens_per_turn: int = 8192,
     max_total_tokens: int = 65536,
+    transcript_budget: int | None = 40960,
+    wall_clock_limit_seconds: float | None = 2400.0,
     enable_thinking: bool = True,
     prefill_think_start: bool = True,
-    include_fewshot: bool = False,
+    include_fewshot: bool = True,
     experiment_root: str | Path = "outputs/appworld/eval",
     use_mock: bool = False,
     env_factory: EnvFactory | None = None,
@@ -305,6 +316,8 @@ async def evaluate_appworld(
             max_turns=max_turns,
             max_response_tokens_per_turn=max_response_tokens_per_turn,
             max_total_tokens=max_total_tokens,
+            transcript_budget=transcript_budget,
+            wall_clock_limit_seconds=wall_clock_limit_seconds,
             enable_thinking=enable_thinking,
             prefill_think_start=prefill_think_start,
             include_fewshot=include_fewshot,
@@ -317,11 +330,12 @@ async def evaluate_appworld(
         )
         for server in normalized_generators
     ]
-    params = {"temperature": 0.6, "top_p": 0.95}
+    params = {"temperature": 0.6, "top_p": 0.95, "top_k": 20}
     if sampling_params is not None:
         params.update(sampling_params)
     results: list[EvalTaskResult] = []
     think_block_counts: dict[str, int] = {}
+    in_budget_flags: dict[str, bool] = {}
     if concurrency == 1 and len(loops) == 1:
         loop = loops[0]
         for task_id in selected:
@@ -329,10 +343,11 @@ async def evaluate_appworld(
             output = await loop.run(params, task_id=task_id, scenario_id=scenario_id)
             results.append(EvalTaskResult.model_validate(output.extra_fields))
             think_block_counts[task_id] = output.extra_fields["num_think_blocks"]
+            in_budget_flags[task_id] = bool(output.extra_fields.get("in_budget", True))
     else:
         pool = StickyEndpointPool(loops, concurrency=concurrency)
 
-        async def _eval_one(task_id: str) -> tuple[EvalTaskResult, int]:
+        async def _eval_one(task_id: str) -> tuple[EvalTaskResult, int, bool]:
             scenario_id = (scenario_ids or {}).get(task_id)
             async with pool.acquire() as loop:
                 output = await loop.run(
@@ -341,18 +356,21 @@ async def evaluate_appworld(
             return (
                 EvalTaskResult.model_validate(output.extra_fields),
                 int(output.extra_fields["num_think_blocks"]),
+                bool(output.extra_fields.get("in_budget", True)),
             )
 
-        pairs = await asyncio.gather(*(_eval_one(task_id) for task_id in selected))
-        for task_id, (task_result, block_count) in zip(selected, pairs):
+        triples = await asyncio.gather(*(_eval_one(task_id) for task_id in selected))
+        for task_id, (task_result, block_count, in_budget) in zip(selected, triples):
             results.append(task_result)
             think_block_counts[task_id] = block_count
+            in_budget_flags[task_id] = in_budget
 
     summary = summarize_appworld_results(
         results,
         checkpoint=checkpoint,
         split=split,
         think_block_counts=think_block_counts,
+        in_budget_flags=in_budget_flags,
     )
     if output_dir is not None:
         write_appworld_report(summary, output_dir)

@@ -401,9 +401,38 @@ def test_sft_yaml_config(mode):
     root = Path(__file__).resolve().parents[1]
     config = CoTProxySFTConfig.from_yaml(root / "configs" / f"sft_{mode}.yaml")
     assert config.format_mode == mode
+    assert config.epochs == 8
     assert config.epoch_anchor == "teacher"
+    assert config.max_length == 32768
+    assert config.lr_scheduler_type == "constant_with_warmup"
+    assert config.warmup_steps == 2
+    assert config.save_adapter_every_epoch is True
     assert config.fsdp.strategy == "fsdp2"
     assert (config.teacher_per_step, config.replay_per_step) == (17, 3)
+
+
+def test_sampler_appworld_270_trajectories_8_epochs_matches_table8_128_updates():
+    dataset = MixedReplayDataset(
+        [_sample(index, "teacher") for index in range(270)],
+        [_sample(index, "replay") for index in range(1000)],
+    )
+    sampler = MixedRatioBatchSampler(
+        dataset, teacher_per_step=17, replay_per_step=3, seed=42, epoch_anchor="teacher"
+    )
+    assert len(sampler) == 16
+    total_updates = 0
+    replay_draws = []
+    for epoch in range(8):
+        sampler.set_epoch(epoch)
+        batches = list(sampler)
+        total_updates += len(batches)
+        for batch in batches:
+            replay_draws.extend(
+                idx for idx in batch if dataset[idx]["sample_type"] == "replay"
+            )
+    assert total_updates == 128
+    assert len(replay_draws) == 128 * 3 == 384
+    assert len(set(replay_draws)) == 384
 
 
 @pytest.mark.parametrize("safe_serialization", [True, False])

@@ -267,7 +267,7 @@ def test_replay_generation_is_balanced_disjoint_and_reproducible(tmp_path):
     sample = format_replay_sample(record, tokenizer, 500)
     assert (
         tokenizer.decode([label for label in sample.labels if label != -100])
-        == record.response
+        == record.response.removeprefix("<think>\n")
     )
 
 
@@ -277,6 +277,7 @@ def test_rl_dataset_writes_verl_messages_and_typed_metadata(tmp_path):
         ["task-1", "task-1", "task-2"],
         path,
         split="test_normal",
+        include_fewshot=False,
         task_loader=lambda task_id: AppWorldTaskPrompt(
             f"Solve {task_id}.", "scenario-1"
         ),

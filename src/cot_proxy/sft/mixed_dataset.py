@@ -66,7 +66,15 @@ class MixedReplayDataset(Dataset[SampleItem]):
 
 
 class MixedRatioBatchSampler(Sampler[list[int]]):
-    """Cover each enabled pool per epoch, cycling to fill the final update."""
+    """Cover each enabled pool deterministically with fixed per-step ratios.
+
+    With ``epoch_anchor="teacher"`` (matching CoT-Proxy Table 8), each epoch
+    completes one without-replacement pass over the teacher pool (cycling only
+    to fill the final update) while advancing a continuous strided
+    without-replacement stream over the replay pool across epochs. On AppWorld
+    (270 teacher trajectories, 17 teacher + 3 replay per update, 8 epochs),
+    this yields ``ceil(270 / 17) * 8 = 16 * 8 = 128`` updates, matching Table 8.
+    """
 
     def __init__(
         self,

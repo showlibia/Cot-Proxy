@@ -563,3 +563,102 @@ async def test_mine_rl_hard_tasks_multi_gpu_sticky_rollouts(
         used_ports.add(ports[0])
     assert used_ports == {8000, 8001}
 
+
+@pytest.mark.asyncio
+async def test_evaluate_appworld_defaults_top_k_20_fewshot_and_in_budget_rate() -> None:
+    seen_sampling: list[dict] = []
+    seen_prompts: list[str] = []
+
+    async def generate(*, request_id, prompt_ids, sampling_params):
+        seen_sampling.append(dict(sampling_params))
+        prompt_text = "".join(chr(c) for c in prompt_ids)
+        seen_prompts.append(prompt_text)
+        tid = _extract_task_tag(prompt_ids)
+        if tid == "t_ok":
+            return _turn_tokens("done", _COMPLETE)
+        return _turn_tokens("long reasoning " * 10, "print('loop')")
+
+    summary = await evaluate_appworld(
+        _CharTokenizer(),
+        generate,
+        checkpoint="ckpt-table9",
+        split="test_normal",
+        task_ids=["t_ok", "t_over"],
+        env_factory=lambda **kw: _TaggedMockEnv(**kw),
+        max_turns=3,
+        transcript_budget=10600,
+    )
+    assert seen_sampling[0]["temperature"] == 0.6
+    assert seen_sampling[0]["top_p"] == 0.95
+    assert seen_sampling[0]["top_k"] == 20
+    # Default include_fewshot=True includes the LOOP 1-shot Spotify demo.
+    assert "How many playlists do I have in Spotify?" in seen_prompts[0]
+    assert summary.metadata["in_budget_rate"] == pytest.approx(0.5)
+
+
+@pytest.mark.asyncio
+async def test_eval_checkpoint_cli_table9_overrides_forwarded(
+    tmp_path: Path, monkeypatch
+) -> None:
+    mod = _load_script_module("07_eval_checkpoint.py")
+    captured: dict = {}
+
+    async def fake_eval(tokenizer, generator=None, *, generators=None, **kwargs):
+        captured.update(kwargs)
+        return SimpleNamespace(ok=True)
+
+    monkeypatch.setattr(mod, "evaluate_appworld", fake_eval)
+    parser = mod.build_parser()
+    args = parser.parse_args(
+        [
+            "--checkpoint",
+            "Qwen/Qwen3-4B-Thinking-2507",
+            "--use-mock",
+            "--output-dir",
+            str(tmp_path),
+            "--temperature",
+            "0.7",
+            "--top-p",
+            "0.9",
+            "--top-k",
+            "40",
+            "--max-turns",
+            "25",
+            "--max-response-tokens-per-turn",
+            "4096",
+            "--max-total-tokens",
+            "40960",
+            "--transcript-budget",
+            "32768",
+            "--no-fewshot",
+        ]
+    )
+    await mod._evaluate(args)
+    assert captured["sampling_params"] == {
+        "temperature": 0.7,
+        "top_p": 0.9,
+        "top_k": 40,
+    }
+    assert captured["max_turns"] == 25
+    assert captured["max_response_tokens_per_turn"] == 4096
+    assert captured["max_total_tokens"] == 40960
+    assert captured["transcript_budget"] == 32768
+    assert captured["include_fewshot"] is False
+
+    # Passing --transcript-budget 0 disables the budget (None).
+    captured.clear()
+    args_disabled = parser.parse_args(
+        [
+            "--checkpoint",
+            "Qwen/Qwen3-4B-Thinking-2507",
+            "--use-mock",
+            "--output-dir",
+            str(tmp_path),
+            "--transcript-budget",
+            "0",
+        ]
+    )
+    await mod._evaluate(args_disabled)
+    assert captured["transcript_budget"] is None
+    assert captured["include_fewshot"] is True
+

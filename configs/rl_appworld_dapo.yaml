@@ -53,6 +53,7 @@ rollout:
   mode: async
   temperature: 0.8
   top_p: 0.95
+  top_k: 20
   gpu_memory_utilization: 0.6
   enable_prefix_caching: true
   enable_chunked_prefill: true

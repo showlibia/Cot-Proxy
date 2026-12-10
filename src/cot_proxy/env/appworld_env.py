@@ -1,6 +1,7 @@
 """A common interface for real and scripted AppWorld rollouts."""
 
 import ast
+import json
 import os
 from abc import ABC, abstractmethod
 from collections.abc import Mapping, Sequence
@@ -28,6 +29,11 @@ class BaseAppWorldEnv(ABC):
     experiment_name: str
     task_instruction: str
     closed: bool
+
+    @property
+    def task_metadata(self) -> dict[str, Any]:
+        """Optional task prompt metadata (supervisor, date, app_descriptions)."""
+        return dict(getattr(self, "_task_metadata", {}))
 
     @abstractmethod
     def step(self, code: str) -> tuple[str, bool]:
@@ -105,6 +111,7 @@ class RealAppWorldEnv(BaseAppWorldEnv):
         except BaseException:
             self._world_lock.release()
             raise
+        self._task_metadata = _extract_task_object_context(self._world.task)
         self.closed = False
 
     @property
@@ -164,10 +171,12 @@ class MockAppWorldEnv(BaseAppWorldEnv):
         script: Sequence[str] = (),
         outcomes: Mapping[str, tuple[float, float]] | None = None,
         task_instruction: str = "Complete the mock AppWorld task.",
+        task_metadata: Mapping[str, Any] | None = None,
     ) -> None:
         self.task_id = task_id
         self.experiment_name = experiment_name
         self.task_instruction = task_instruction
+        self._task_metadata = dict(task_metadata or {})
         self.closed = False
         self.call_history: list[str] = []
         self._observations = iter(tuple(script))
@@ -207,6 +216,7 @@ class RemoteAppWorldEnv(BaseAppWorldEnv):
         max_interactions: int = 50,
         timeout_seconds: float = 120.0,
         transport: httpx.BaseTransport | None = None,
+        appworld_root: str | Path | None = None,
         **world_options: Any,
     ) -> None:
         self.task_id = task_id
@@ -233,6 +243,10 @@ class RemoteAppWorldEnv(BaseAppWorldEnv):
         except BaseException:
             self._client.close()
             raise
+        metadata = load_task_prompt_context(task_id, appworld_root=appworld_root)
+        if isinstance(data, Mapping):
+            metadata.update(_extract_prompt_context(data))
+        self._task_metadata = metadata
         self.closed = False
 
     def _post(self, path: str, payload: dict[str, Any]) -> Any:
@@ -325,3 +339,94 @@ def load_task_ids(
 
             task_ids = sdk_load_task_ids(split)
     return task_ids[:limit]
+
+
+def _normalize_supervisor(raw: Any) -> dict[str, str] | None:
+    if raw is None:
+        return None
+    fields = ("first_name", "last_name", "email", "phone_number")
+    if isinstance(raw, Mapping):
+        supervisor = {k: str(raw[k]) for k in fields if raw.get(k) is not None}
+    else:
+        supervisor = {
+            k: str(getattr(raw, k))
+            for k in fields
+            if getattr(raw, k, None) is not None
+        }
+    return supervisor or None
+
+
+def _normalize_date(raw: Any) -> str | None:
+    if raw is None:
+        return None
+    if hasattr(raw, "isoformat"):
+        try:
+            return str(raw.isoformat(timespec="seconds"))
+        except TypeError:
+            return str(raw.isoformat())
+    text = str(raw).strip()
+    return text or None
+
+
+def _normalize_app_descriptions(raw: Any) -> str | None:
+    if raw is None:
+        return None
+    if isinstance(raw, str):
+        return raw if raw.strip() else None
+    if isinstance(raw, Mapping):
+        if not raw:
+            return None
+        return json.dumps(
+            [{"name": str(k), "description": str(v)} for k, v in raw.items()],
+            indent=1,
+        )
+    if isinstance(raw, Sequence):
+        items = list(raw)
+        return json.dumps(items, indent=1) if items else None
+    return None
+
+
+def _extract_prompt_context(data: Mapping[str, Any]) -> dict[str, Any]:
+    context: dict[str, Any] = {}
+    supervisor = _normalize_supervisor(data.get("supervisor"))
+    if supervisor is not None:
+        context["supervisor"] = supervisor
+    date = _normalize_date(data.get("date") or data.get("datetime"))
+    if date is not None:
+        context["date"] = date
+    app_descriptions = _normalize_app_descriptions(data.get("app_descriptions"))
+    if app_descriptions is not None:
+        context["app_descriptions"] = app_descriptions
+    return context
+
+
+def _extract_task_object_context(task: Any) -> dict[str, Any]:
+    if task is None:
+        return {}
+    return _extract_prompt_context(
+        {
+            "supervisor": getattr(task, "supervisor", None),
+            "datetime": getattr(task, "datetime", None),
+            "app_descriptions": getattr(task, "app_descriptions", None),
+        }
+    )
+
+
+def load_task_prompt_context(
+    task_id: str,
+    appworld_root: str | Path | None = None,
+) -> dict[str, Any]:
+    """Load LOOP prompt metadata (supervisor, date, app_descriptions) offline."""
+    root = appworld_root or os.getenv("APPWORLD_ROOT")
+    if not root:
+        return {}
+    specs_path = Path(root) / "data" / "tasks" / task_id / "specs.json"
+    if not specs_path.is_file():
+        return {}
+    try:
+        specs = json.loads(specs_path.read_text(encoding="utf-8"))
+    except (OSError, json.JSONDecodeError):
+        return {}
+    if not isinstance(specs, Mapping):
+        return {}
+    return _extract_prompt_context(specs)

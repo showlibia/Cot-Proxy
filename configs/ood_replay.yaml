@@ -19,8 +19,12 @@ holdout_drift_samples: 100
 seed: 42
 train_jsonl_path: data/replay/train.jsonl
 holdout_jsonl_path: data/replay/holdout.jsonl
+require_closed_think: true
+require_stop_finish: true
+oversample_factor: 1.5
 
 sampling:
   temperature: 0.6
   top_p: 0.95
-  max_tokens: 4096
+  top_k: 20
+  max_tokens: 16384

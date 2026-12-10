@@ -2,7 +2,7 @@ model: Qwen/Qwen3-4B-Thinking-2507
 format_mode: action_only
 epochs: 8
 epoch_anchor: teacher
-max_length: 65536
+max_length: 32768
 lora_rank: 16
 lora_alpha: 32
 lora_target_modules: all-linear
@@ -13,6 +13,8 @@ replay_per_step: 3
 kl_chunk_size: 512
 kl_loss_weight: 1.0
 learning_rate: 0.00003
+lr_scheduler_type: constant_with_warmup
+warmup_steps: 2
 max_grad_norm: 1.0
 seed: 42
 # Dataset preparation reads raw records and writes tokenized training samples.
@@ -21,6 +23,7 @@ raw_replay_jsonl_path: data/replay/train.jsonl
 teacher_jsonl_path: data/formatted/action_only/teacher.jsonl
 replay_jsonl_path: data/formatted/action_only/replay.jsonl
 checkpoint_root: checkpoints/sft
+save_adapter_every_epoch: true
 logger: [console, jsonl, swanlab]
 project_name: cot-proxy-appworld
 experiment_name: sft-action-only

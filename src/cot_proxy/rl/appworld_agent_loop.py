@@ -16,7 +16,11 @@ from weakref import WeakValueDictionary
 
 from ..env.action_parser import detect_summary_leakage, extract_python_action
 from ..env.appworld_env import BaseAppWorldEnv, create_appworld_env
-from ..env.prompts import build_initial_messages
+from ..env.prompts import (
+    OBSERVATION_TRUNCATION_MESSAGE,
+    build_initial_messages,
+    format_appworld_observation,
+)
 from ..schemas import append_jsonl
 from .reward import compute_score
 
@@ -160,12 +164,14 @@ class AppWorldAgentLoop(AgentLoopBase):
         max_response_tokens_per_turn: int = 4096,
         max_total_tokens: int = 32768,
         max_observation_tokens: int = 3000,
+        transcript_budget: int | None = None,
+        wall_clock_limit_seconds: float | None = None,
         remote_environment_urls: str | Sequence[str] | None = None,
         experiment_prefix: str = "rl_rollout",
         experiment_root: str | Path = "outputs/appworld/rl",
         enable_thinking: bool | None = None,
         prefill_think_start: bool = True,
-        include_fewshot: bool = False,
+        include_fewshot: bool = True,
         use_mock: bool = False,
         env_factory: EnvFactory | None = None,
         rollout_log_path: str | Path | None = None,
@@ -183,6 +189,10 @@ class AppWorldAgentLoop(AgentLoopBase):
             < 1
         ):
             raise ValueError("AppWorld rollout budgets must be positive")
+        if transcript_budget is not None and transcript_budget < 1:
+            raise ValueError("transcript_budget must be positive when set")
+        if wall_clock_limit_seconds is not None and wall_clock_limit_seconds <= 0:
+            raise ValueError("wall_clock_limit_seconds must be positive when set")
         if tokenizer is None or server_manager is None:
             raise ValueError("AppWorld rollouts require a tokenizer and server manager")
         self.apply_chat_template_kwargs: dict[str, Any] = {}
@@ -202,6 +212,8 @@ class AppWorldAgentLoop(AgentLoopBase):
         self.max_response_tokens_per_turn = max_response_tokens_per_turn
         self.max_total_tokens = max_total_tokens
         self.max_observation_tokens = max_observation_tokens
+        self.transcript_budget = transcript_budget
+        self.wall_clock_limit_seconds = wall_clock_limit_seconds
         self.experiment_prefix = experiment_prefix
         self.enable_thinking = (
             self.apply_chat_template_kwargs.get("enable_thinking", True)
@@ -289,18 +301,67 @@ class AppWorldAgentLoop(AgentLoopBase):
             separator = f"{_TURN_END}\n"
         prefix = f"{separator}<|im_start|>user\n"
         suffix = f"{_TURN_END}\n{_ASSISTANT_HEADER}{think_prefill}"
-        content = self._encode(observation)
+        formatted = format_appworld_observation(
+            observation, use_loop_format=self.include_fewshot
+        )
+        content = self._encode(formatted)
         if len(content) <= self.max_observation_tokens:
-            return self._encode(prefix + observation + suffix), False
-        marker = self._encode("\n[output truncated]")
-        if len(marker) > self.max_observation_tokens:
-            marker = self._encode("…")
-        if len(marker) > self.max_observation_tokens:
+            return self._encode(prefix + formatted + suffix), False
+
+        wrapper_tokens = (
+            len(self._encode("Output:\n```\n")) + len(self._encode("\n```"))
+            if self.include_fewshot
+            else 0
+        )
+        available = self.max_observation_tokens - wrapper_tokens
+        marker_text: str | None = None
+        marker_ids: list[int] = []
+        for candidate in (OBSERVATION_TRUNCATION_MESSAGE, "\n[output truncated]", "…"):
+            encoded = self._encode(candidate)
+            if len(encoded) <= available:
+                marker_text = candidate
+                marker_ids = encoded
+                break
+        if marker_text is None:
             raise ValueError("max_observation_tokens must fit a truncation marker")
-        keep = self.max_observation_tokens - len(marker)
-        return self._encode(prefix) + content[:keep] + marker + self._encode(
-            suffix
-        ), True
+
+        keep = available - len(marker_ids)
+        raw_tokens = self._encode(observation)
+        if keep <= 0:
+            kept_text = ""
+        else:
+            approx_text = self.tokenizer.decode(
+                raw_tokens[:keep], skip_special_tokens=False
+            )
+            cutoff = min(len(approx_text), len(observation))
+            split_idx = observation.rfind("\n", 0, cutoff)
+            if split_idx == -1:
+                split_idx = observation.rfind(" ", 0, cutoff)
+            kept_text = observation[:split_idx] if split_idx > 0 else approx_text
+
+        truncated_body = format_appworld_observation(
+            kept_text + marker_text, use_loop_format=self.include_fewshot
+        )
+        if len(self._encode(truncated_body)) > self.max_observation_tokens:
+            lo, hi = 0, min(keep, len(raw_tokens))
+            best_text = ""
+            while lo <= hi:
+                mid = (lo + hi) // 2
+                candidate = self.tokenizer.decode(
+                    raw_tokens[:mid], skip_special_tokens=False
+                )
+                cand_body = format_appworld_observation(
+                    candidate + marker_text, use_loop_format=self.include_fewshot
+                )
+                if len(self._encode(cand_body)) <= self.max_observation_tokens:
+                    best_text = candidate
+                    lo = mid + 1
+                else:
+                    hi = mid - 1
+            truncated_body = format_appworld_observation(
+                best_text + marker_text, use_loop_format=self.include_fewshot
+            )
+        return self._encode(prefix + truncated_body + suffix), True
 
     @staticmethod
     def _think_stats(
@@ -374,10 +435,17 @@ class AppWorldAgentLoop(AgentLoopBase):
 
         try:
             env = await _world_call(bool(url), open_world)
+            metadata = getattr(env, "task_metadata", None) or {}
             messages = (
                 list(raw_prompt)
                 if raw_prompt is not None
-                else build_initial_messages(env.task_instruction, self.include_fewshot)
+                else build_initial_messages(
+                    env.task_instruction,
+                    self.include_fewshot,
+                    supervisor=metadata.get("supervisor"),
+                    date=metadata.get("date"),
+                    app_descriptions=metadata.get("app_descriptions"),
+                )
             )
             return await self._rollout(env, scenario_id, messages, sampling_params)
         finally:
@@ -413,9 +481,15 @@ class AppWorldAgentLoop(AgentLoopBase):
         generate_time = action_time = 0.0
         remote = bool(self.remote_urls)
         completed = await _world_call(remote, env.task_completed)
+        rollout_start = perf_counter()
         observation_truncated_turns = unclosed_think_turns = format_error_turns = 0
         traceback_turns = 0
         hit_context_limit = budget <= 0
+        hit_transcript_budget = (
+            self.transcript_budget is not None
+            and len(prompt_ids) >= self.transcript_budget
+        )
+        hit_wall_clock_limit = False
         empty_generation = False
         last_observation_tokens = 0
         collect_trace = self.on_rollout is not None or (
@@ -440,8 +514,18 @@ class AppWorldAgentLoop(AgentLoopBase):
             )
 
         while (
-            not completed and num_turns < self.max_turns and len(response_ids) < budget
+            not completed
+            and num_turns < self.max_turns
+            and len(response_ids) < budget
+            and not hit_transcript_budget
+            and not hit_wall_clock_limit
         ):
+            if (
+                self.wall_clock_limit_seconds is not None
+                and perf_counter() - rollout_start >= self.wall_clock_limit_seconds
+            ):
+                hit_wall_clock_limit = True
+                break
             max_tokens = min(turn_cap, budget - len(response_ids))
             start_time = perf_counter()
             generation = await self.server_manager.generate(
@@ -520,14 +604,37 @@ class AppWorldAgentLoop(AgentLoopBase):
                 )
 
             hit_context_limit = not completed and len(response_ids) >= budget
+            hit_transcript_budget = (
+                not completed
+                and self.transcript_budget is not None
+                and len(prompt_ids) + len(response_ids) >= self.transcript_budget
+            )
+            hit_wall_clock_limit = (
+                not completed
+                and self.wall_clock_limit_seconds is not None
+                and perf_counter() - rollout_start >= self.wall_clock_limit_seconds
+            )
             clipped = False
             observation_ids: list[int] = []
-            if not (completed or num_turns == self.max_turns or hit_context_limit):
+            if not (
+                completed
+                or num_turns == self.max_turns
+                or hit_context_limit
+                or hit_transcript_budget
+                or hit_wall_clock_limit
+            ):
                 observation_ids, clipped = self._observation_ids(
                     observation, generated_text, think_prefill
                 )
                 if len(response_ids) + len(observation_ids) >= budget:
                     hit_context_limit = True
+                    observation_ids = []
+                elif (
+                    self.transcript_budget is not None
+                    and len(prompt_ids) + len(response_ids) + len(observation_ids)
+                    >= self.transcript_budget
+                ):
+                    hit_transcript_budget = True
                     observation_ids = []
             if collect_trace:
                 trace_turns.append(
@@ -542,7 +649,13 @@ class AppWorldAgentLoop(AgentLoopBase):
                         "format_error": format_error,
                     }
                 )
-            if completed or num_turns == self.max_turns or hit_context_limit:
+            if (
+                completed
+                or num_turns == self.max_turns
+                or hit_context_limit
+                or hit_transcript_budget
+                or hit_wall_clock_limit
+            ):
                 break
             observation_truncated_turns += int(clipped)
             last_observation_tokens = len(observation_ids)
@@ -559,16 +672,24 @@ class AppWorldAgentLoop(AgentLoopBase):
             compute_score=perf_counter() - start_time,
         )
         tgc = compute_score("appworld", "", extra_info={"tgc": result.tgc})
+        wall_clock_seconds = perf_counter() - rollout_start
         if completed:
             stop_reason = "completed"
         elif empty_generation:
             stop_reason = "empty_generation"
+        elif hit_wall_clock_limit:
+            stop_reason = "wall_clock_limit"
+        elif hit_transcript_budget:
+            stop_reason = "transcript_budget"
         elif hit_context_limit:
             stop_reason = "context_limit"
         elif num_turns == self.max_turns:
             stop_reason = "max_turns"
         else:
             stop_reason = "stopped"
+        in_budget = not (
+            hit_transcript_budget or hit_context_limit or hit_wall_clock_limit
+        )
         extra_fields = {
             "tgc": tgc,
             "sgc": result.sgc,
@@ -576,9 +697,18 @@ class AppWorldAgentLoop(AgentLoopBase):
             "completed": result.completed,
             "stop_reason": stop_reason,
             "truncated": not completed
-            and (hit_context_limit or num_turns == self.max_turns),
+            and (
+                hit_context_limit
+                or hit_transcript_budget
+                or hit_wall_clock_limit
+                or num_turns == self.max_turns
+            ),
             "hit_max_turns": not completed and num_turns == self.max_turns,
             "hit_context_limit": not completed and hit_context_limit,
+            "hit_transcript_budget": not completed and hit_transcript_budget,
+            "hit_wall_clock_limit": not completed and hit_wall_clock_limit,
+            "in_budget": in_budget,
+            "wall_clock_seconds": wall_clock_seconds,
             "observation_truncated_turns": observation_truncated_turns,
             "action_tokens": sum(response_mask),
             "total_response_tokens": len(response_ids),

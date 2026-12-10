@@ -19,6 +19,7 @@ from cot_proxy.sft.verl_sft_trainer import (
     CoTProxyFSDPSFTTrainer,
     CoTProxySFTConfig,
     _build_lr_scheduler,
+    _wrap_peft_lora,
 )
 
 
@@ -430,15 +431,21 @@ def test_fit_logs_on_rank0_only_and_finishes_on_error(tmp_path, monkeypatch):
 
 def test_sft_config_defaults_and_yaml_scheduler_and_adapter_export():
     default_cfg = CoTProxySFTConfig()
+    assert default_cfg.max_length == 32768
     assert default_cfg.save_adapter_every_epoch is True
     assert default_cfg.lr_scheduler_type == "constant_with_warmup"
     assert default_cfg.warmup_steps == 2
+    assert default_cfg.adam_betas == (0.9, 0.999)
+    assert default_cfg.adam_eps == pytest.approx(1e-8)
+    assert default_cfg.weight_decay == pytest.approx(0.01)
 
     root = Path(__file__).resolve().parents[1]
-    yaml_cfg = CoTProxySFTConfig.from_yaml(root / "configs" / "sft_cot_proxy.yaml")
-    assert yaml_cfg.save_adapter_every_epoch is True
-    assert yaml_cfg.lr_scheduler_type == "constant_with_warmup"
-    assert yaml_cfg.warmup_steps == 2
+    for name in ("sft_cot_proxy.yaml", "sft_action_only.yaml"):
+        yaml_cfg = CoTProxySFTConfig.from_yaml(root / "configs" / name)
+        assert yaml_cfg.max_length == 32768
+        assert yaml_cfg.save_adapter_every_epoch is True
+        assert yaml_cfg.lr_scheduler_type == "constant_with_warmup"
+        assert yaml_cfg.warmup_steps == 2
 
     none_warmup_cfg = CoTProxySFTConfig(
         lr_scheduler_type="cosine", warmup_steps=None, save_adapter_every_epoch=False
@@ -452,6 +459,9 @@ def test_sft_config_defaults_and_yaml_scheduler_and_adapter_export():
 
     with pytest.raises(ValidationError):
         CoTProxySFTConfig(warmup_steps=-1)
+
+    with pytest.raises(ValidationError):
+        CoTProxySFTConfig(adam_betas=(1.0, 0.999))
 
 
 def test_fit_exports_per_epoch_adapters_and_final_adapter(tmp_path, monkeypatch):
@@ -597,9 +607,28 @@ def test_constant_with_warmup_and_cosine_lr_schedulers(monkeypatch):
         total_steps=60,
         num_steps=8,
     )
-    assert lrs[0] == pytest.approx(0.0)
-    assert lrs[1] == pytest.approx(1.5e-5)
+    # Step 1 uses 1/2 * lr (never wasted at 0.0), step 2 uses 2/2 * lr, then constant.
+    assert lrs[0] == pytest.approx(1.5e-5)
+    assert lrs[1] == pytest.approx(3.0e-5)
     assert all(lr == pytest.approx(3e-5) for lr in lrs[2:])
+
+    lrs_four = _collect_lrs(
+        lr_scheduler_type="constant_with_warmup",
+        warmup_steps=4,
+        total_steps=60,
+        num_steps=6,
+    )
+    assert lrs_four == pytest.approx(
+        [0.75e-5, 1.5e-5, 2.25e-5, 3.0e-5, 3.0e-5, 3.0e-5]
+    )
+
+    lrs_zero_warmup = _collect_lrs(
+        lr_scheduler_type="constant_with_warmup",
+        warmup_steps=0,
+        total_steps=60,
+        num_steps=4,
+    )
+    assert lrs_zero_warmup == pytest.approx([3.0e-5] * 4)
 
     # Default warmup_steps=None uses 2 warmup steps and never decays past total_steps.
     lrs_default = _collect_lrs(
@@ -609,16 +638,6 @@ def test_constant_with_warmup_and_cosine_lr_schedulers(monkeypatch):
         num_steps=8,
     )
     assert lrs_default == pytest.approx(lrs)
-
-    # Fallback LambdaLR when transformers is unavailable matches exact schedule.
-    monkeypatch.setitem(sys.modules, "transformers", None)
-    lrs_fallback = _collect_lrs(
-        lr_scheduler_type="constant_with_warmup",
-        warmup_steps=2,
-        total_steps=60,
-        num_steps=8,
-    )
-    assert lrs_fallback == pytest.approx(lrs)
 
     # Cosine branch forwards warmup_steps (or 10% of total_steps when None) to veRL.
     cosine_calls: list[tuple[int, int]] = []
@@ -642,3 +661,85 @@ def test_constant_with_warmup_and_cosine_lr_schedulers(monkeypatch):
         lr_scheduler_type="cosine", warmup_steps=None, total_steps=100, num_steps=2
     )
     assert cosine_calls == [(5, 100), (10, 100)]
+
+
+def test_wrap_peft_lora_keeps_base_bf16_and_trainable_lora_fp32(monkeypatch):
+    captured: dict[str, object] = {}
+
+    class _FakeBaseModel(nn.Module):
+        def __init__(self):
+            super().__init__()
+            self.base_proj = nn.Linear(4, 4, bias=False).to(torch.bfloat16)
+
+    class _FakePeftWrapper(nn.Module):
+        def __init__(self, base: nn.Module):
+            super().__init__()
+            for param in base.parameters():
+                param.requires_grad = False
+            self.base_model = base
+            self.lora_A = nn.Parameter(torch.randn(2, 4, dtype=torch.float32))
+            self.lora_B = nn.Parameter(torch.zeros(4, 2, dtype=torch.float32))
+
+        def forward(self, x: torch.Tensor) -> torch.Tensor:
+            base_out = self.base_model.base_proj(x.to(torch.bfloat16))
+            lora_out = (x.float() @ self.lora_A.t()) @ self.lora_B.t()
+            return base_out + lora_out.to(base_out.dtype)
+
+    fake_peft = ModuleType("peft")
+
+    class _TaskType:
+        CAUSAL_LM = "CAUSAL_LM"
+
+    def _fake_lora_config(**kwargs):
+        captured["lora_config"] = kwargs
+        return kwargs
+
+    def _fake_get_peft_model(base_model, peft_config, *, autocast_adapter_dtype=True):
+        captured["autocast_adapter_dtype"] = autocast_adapter_dtype
+        return _FakePeftWrapper(base_model)
+
+    fake_peft.LoraConfig = _fake_lora_config  # type: ignore[attr-defined]
+    fake_peft.TaskType = _TaskType  # type: ignore[attr-defined]
+    fake_peft.get_peft_model = _fake_get_peft_model  # type: ignore[attr-defined]
+    monkeypatch.setitem(sys.modules, "peft", fake_peft)
+
+    cfg = CoTProxySFTConfig(
+        lora_rank=16,
+        lora_alpha=32,
+        lora_dropout=0.0,
+        adam_betas=(0.9, 0.95),
+        adam_eps=1e-7,
+        weight_decay=0.02,
+    )
+    wrapped = _wrap_peft_lora(_FakeBaseModel(), cfg)
+    assert captured["autocast_adapter_dtype"] is True
+    assert captured["lora_config"]["r"] == 16
+    assert captured["lora_config"]["lora_alpha"] == 32
+
+    frozen_dtypes = {p.dtype for p in wrapped.parameters() if not p.requires_grad}
+    trainable_dtypes = {p.dtype for p in wrapped.parameters() if p.requires_grad}
+    assert frozen_dtypes == {torch.bfloat16}
+    assert trainable_dtypes == {torch.float32}
+
+    optimizer = torch.optim.AdamW(
+        (p for p in wrapped.parameters() if p.requires_grad),
+        lr=cfg.learning_rate,
+        betas=cfg.adam_betas,
+        eps=cfg.adam_eps,
+        weight_decay=cfg.weight_decay,
+    )
+    group = optimizer.param_groups[0]
+    assert group["betas"] == (0.9, 0.95)
+    assert group["eps"] == pytest.approx(1e-7)
+    assert group["weight_decay"] == pytest.approx(0.02)
+
+    out = wrapped(torch.randn(2, 4, dtype=torch.bfloat16))
+    out.float().sum().backward()
+    optimizer.step()
+    for p in wrapped.parameters():
+        if p.requires_grad:
+            assert p.dtype == torch.float32
+            assert optimizer.state[p]["exp_avg"].dtype == torch.float32
+            assert optimizer.state[p]["exp_avg_sq"].dtype == torch.float32
+        else:
+            assert p.dtype == torch.bfloat16

@@ -63,7 +63,7 @@ class CoTProxySFTConfig(BaseModel):
     format_mode: Literal["cot_proxy", "action_only", "summary_as_cot"] = "cot_proxy"
     epochs: int = Field(default=8, gt=0)
     epoch_anchor: Literal["teacher", "max"] = "teacher"
-    max_length: int = Field(default=65536, gt=1)
+    max_length: int = Field(default=32768, gt=1)
     lora_rank: int = Field(default=16, gt=0)
     lora_alpha: int = Field(default=32, gt=0)
     lora_target_modules: str | list[str] = "all-linear"
@@ -74,6 +74,9 @@ class CoTProxySFTConfig(BaseModel):
     kl_chunk_size: int = Field(default=512, gt=0)
     kl_loss_weight: float = Field(default=1.0, ge=0.0)
     learning_rate: float = Field(default=0.00003, gt=0.0)
+    adam_betas: tuple[float, float] = (0.9, 0.999)
+    adam_eps: float = Field(default=1e-8, gt=0.0)
+    weight_decay: float = Field(default=0.01, ge=0.0)
     lr_scheduler_type: Literal["constant_with_warmup", "cosine"] = (
         "constant_with_warmup"
     )
@@ -92,6 +95,14 @@ class CoTProxySFTConfig(BaseModel):
     enable_gradient_checkpointing: bool = True
     use_remove_padding: bool = True
     fsdp: FSDPConfig = Field(default_factory=FSDPConfig)
+
+    @field_validator("adam_betas")
+    @classmethod
+    def _validate_adam_betas(cls, value: tuple[float, float]) -> tuple[float, float]:
+        beta1, beta2 = value
+        if not (0.0 <= beta1 < 1.0 and 0.0 <= beta2 < 1.0):
+            raise ValueError("adam_betas must contain two floats in [0.0, 1.0)")
+        return (float(beta1), float(beta2))
 
     @field_validator("logger")
     @classmethod
@@ -151,6 +162,28 @@ def _supervised_counts(batch: Mapping[str, Tensor]) -> Tensor:
     return torch.stack(((valid & ~replay).sum(), (valid & replay).sum()))
 
 
+def _wrap_peft_lora(base_model: nn.Module, config: CoTProxySFTConfig) -> nn.Module:
+    """Attach fp32 LoRA adapters onto a lower-precision base model (Table 8)."""
+    from peft import LoraConfig, TaskType, get_peft_model
+
+    model = get_peft_model(
+        base_model,
+        LoraConfig(
+            task_type=TaskType.CAUSAL_LM,
+            r=config.lora_rank,
+            lora_alpha=config.lora_alpha,
+            target_modules=config.lora_target_modules,
+            lora_dropout=config.lora_dropout,
+            bias="none",
+        ),
+        autocast_adapter_dtype=True,
+    )
+    for parameter in model.parameters():
+        if parameter.requires_grad and parameter.dtype != torch.float32:
+            parameter.data = parameter.data.to(torch.float32)
+    return model
+
+
 def _build_lr_scheduler(
     optimizer: torch.optim.Optimizer,
     *,
@@ -160,20 +193,18 @@ def _build_lr_scheduler(
 ) -> torch.optim.lr_scheduler.LRScheduler:
     if lr_scheduler_type == "constant_with_warmup":
         num_warmup_steps = warmup_steps if warmup_steps is not None else 2
-        try:
-            from transformers import get_constant_schedule_with_warmup
-        except ImportError:
-            return torch.optim.lr_scheduler.LambdaLR(
-                optimizer,
-                lambda step: (
-                    float(step) / float(max(1, num_warmup_steps))
-                    if step < num_warmup_steps
-                    else 1.0
-                ),
-            )
-        return get_constant_schedule_with_warmup(
-            optimizer, num_warmup_steps=num_warmup_steps
-        )
+
+        # optimizer.step() runs before lr_scheduler.step(): step index 0 is
+        # optimizer update 1, so warm up as (step + 1) / num_warmup_steps to
+        # avoid wasting update 1 at lr=0.0.
+        def _constant_with_warmup(step: int) -> float:
+            if num_warmup_steps <= 0:
+                return 1.0
+            if step < num_warmup_steps:
+                return float(step + 1) / float(num_warmup_steps)
+            return 1.0
+
+        return torch.optim.lr_scheduler.LambdaLR(optimizer, _constant_with_warmup)
     if lr_scheduler_type == "cosine":
         from verl.utils.torch_functional import get_cosine_schedule_with_warmup
 
@@ -263,7 +294,6 @@ class CoTProxyFSDPSFTTrainer(FSDPSFTTrainer):
         )
 
     def _build_model_optimizer(self):
-        from peft import LoraConfig, TaskType, get_peft_model
         from torch.distributed.fsdp import CPUOffload, FullyShardedDataParallel
         from torch.distributed.fsdp import MixedPrecision, ShardingStrategy
         from transformers import AutoConfig, AutoModelForCausalLM
@@ -294,18 +324,7 @@ class CoTProxyFSDPSFTTrainer(FSDPSFTTrainer):
                 if dtype != torch.float32
                 else "sdpa",
             )
-            self.model = get_peft_model(
-                base_model,
-                LoraConfig(
-                    task_type=TaskType.CAUSAL_LM,
-                    r=config.lora_rank,
-                    lora_alpha=config.lora_alpha,
-                    target_modules=config.lora_target_modules,
-                    lora_dropout=config.lora_dropout,
-                    bias="none",
-                ),
-                autocast_adapter_dtype=False,
-            ).to(dtype)
+            self.model = _wrap_peft_lora(base_model, config)
         if config.enable_gradient_checkpointing:
             self.model.gradient_checkpointing_enable(
                 gradient_checkpointing_kwargs={"use_reentrant": False}
@@ -355,6 +374,9 @@ class CoTProxyFSDPSFTTrainer(FSDPSFTTrainer):
                 if parameter.requires_grad
             ),
             lr=config.learning_rate,
+            betas=config.adam_betas,
+            eps=config.adam_eps,
+            weight_decay=config.weight_decay,
         )
         self.steps_per_epoch = len(self.train_dataloader)
         self.total_steps = self.steps_per_epoch * config.epochs

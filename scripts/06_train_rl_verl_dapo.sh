@@ -136,6 +136,8 @@ overrides = {
     "trainer.save_freq": 10,
     "trainer.test_freq": 10,
 }
+if "top_k" in rollout and rollout["top_k"] is not None:
+    overrides[f"{rollout_prefix}.top_k"] = int(rollout["top_k"])
 raw_keep = os.getenv("MAX_CKPT_TO_KEEP")
 keep_ckpt = (
     config.get("max_actor_ckpt_to_keep")

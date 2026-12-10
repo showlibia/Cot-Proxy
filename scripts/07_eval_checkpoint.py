@@ -105,7 +105,27 @@ async def _evaluate(args):
         "output_dir": args.output_dir,
         "save_rollouts": not args.no_save_rollouts,
         "concurrency": concurrency,
+        "include_fewshot": not args.no_fewshot,
     }
+    sampling_overrides = {}
+    if args.temperature is not None:
+        sampling_overrides["temperature"] = args.temperature
+    if args.top_p is not None:
+        sampling_overrides["top_p"] = args.top_p
+    if args.top_k is not None:
+        sampling_overrides["top_k"] = args.top_k
+    if sampling_overrides:
+        options["sampling_params"] = sampling_overrides
+    if args.max_turns is not None:
+        options["max_turns"] = args.max_turns
+    if args.max_response_tokens_per_turn is not None:
+        options["max_response_tokens_per_turn"] = args.max_response_tokens_per_turn
+    if args.max_total_tokens is not None:
+        options["max_total_tokens"] = args.max_total_tokens
+    if args.transcript_budget is not None:
+        options["transcript_budget"] = (
+            None if args.transcript_budget == 0 else args.transcript_budget
+        )
     if args.use_mock:
         tokenizer = MockTokenizer()
 
@@ -259,6 +279,53 @@ def build_parser() -> argparse.ArgumentParser:
     )
     parser.add_argument("--limit-tasks", type=int)
     parser.add_argument(
+        "--temperature",
+        type=float,
+        default=None,
+        help="Sampling temperature override (default: 0.6).",
+    )
+    parser.add_argument(
+        "--top-p",
+        type=float,
+        default=None,
+        help="Sampling top_p override (default: 0.95).",
+    )
+    parser.add_argument(
+        "--top-k",
+        type=int,
+        default=None,
+        help="Sampling top_k override (default: 20).",
+    )
+    parser.add_argument(
+        "--max-turns",
+        type=int,
+        default=None,
+        help="Maximum agent turns per task (default: 50).",
+    )
+    parser.add_argument(
+        "--max-response-tokens-per-turn",
+        type=int,
+        default=None,
+        help="Per-turn generation token cap (default: 8192).",
+    )
+    parser.add_argument(
+        "--max-total-tokens",
+        type=int,
+        default=None,
+        help="Maximum model context tokens (default: 65536).",
+    )
+    parser.add_argument(
+        "--transcript-budget",
+        type=int,
+        default=None,
+        help="Table 9 transcript token budget (default: 40960; pass 0 to disable).",
+    )
+    parser.add_argument(
+        "--no-fewshot",
+        action="store_true",
+        help="Disable the LOOP 1-shot demonstration and use the minimal 0-shot prompt.",
+    )
+    parser.add_argument(
         "--output-dir", type=Path, default=Path("outputs/appworld/eval")
     )
     parser.add_argument(
@@ -291,6 +358,17 @@ def main(argv: Sequence[str] | None = None) -> None:
     args = parser.parse_args(argv)
     if args.concurrency is not None and args.concurrency < 1:
         parser.error("--concurrency must be at least 1.")
+    if args.max_turns is not None and args.max_turns < 1:
+        parser.error("--max-turns must be positive.")
+    if (
+        args.max_response_tokens_per_turn is not None
+        and args.max_response_tokens_per_turn < 1
+    ):
+        parser.error("--max-response-tokens-per-turn must be positive.")
+    if args.max_total_tokens is not None and args.max_total_tokens < 1:
+        parser.error("--max-total-tokens must be positive.")
+    if args.transcript_budget is not None and args.transcript_budget < 0:
+        parser.error("--transcript-budget must be nonnegative.")
     if bool(args.init_model) != bool(args.holdout_replay_jsonl):
         parser.error(
             "--init-model and --holdout-replay-jsonl must be supplied together."

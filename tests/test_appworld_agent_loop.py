@@ -12,6 +12,10 @@ import pytest
 import torch
 
 from cot_proxy.env.appworld_env import MockAppWorldEnv, RemoteAppWorldEnv
+from cot_proxy.env.prompts import (
+    OBSERVATION_TRUNCATION_MESSAGE,
+    format_appworld_observation,
+)
 from cot_proxy.eval.appworld_eval import OpenAICompletionGenerator, evaluate_appworld
 from cot_proxy.eval.kl_drift import compute_holdout_kl_drift
 from cot_proxy.eval.single_turn_hooks import (
@@ -127,7 +131,8 @@ async def test_rollout_preserves_token_history_and_mask():
     initial_prompt = (
         f"<|im_start|>user\nUse the supplied task prompt.{_END}\n{_ASSISTANT}<think>\n"
     )
-    observation = f"\n<|im_start|>user\nfirst observation{_END}\n{_ASSISTANT}<think>\n"
+    formatted_obs = format_appworld_observation("first observation")
+    observation = f"\n<|im_start|>user\n{formatted_obs}{_END}\n{_ASSISTANT}<think>\n"
     observation_ids = list(map(ord, observation))
     first_request, second_request = server.requests
     assert first_request[0] != second_request[0]
@@ -140,7 +145,7 @@ async def test_rollout_preserves_token_history_and_mask():
         initial_prompt,
         "<think>",
         "</think>",
-        "first observation",
+        formatted_obs,
         observation,
     ]
     assert output.response_ids == first.token_ids + observation_ids + second.token_ids
@@ -254,27 +259,53 @@ async def test_context_limit_and_unclosed_thinking():
 async def test_truncated_observation_and_injected_delimiters_fit_budget():
     first = generated(turn("inspect", "print(1)").removesuffix(_END))
     last = generated(turn("done", _COMPLETE))
-    env = MockAppWorldEnv("task", "exp", script=["x" * 5000])
+    lines = "\n".join(f"line {i:03d}: payload value" for i in range(40))
+    env = MockAppWorldEnv("task", "exp", script=[lines])
     loop = AppWorldAgentLoop(
         tokenizer=RecordingTokenizer(),
         server_manager=RecordingServer(first, last),
         env_factory=lambda **_: env,
-        max_observation_tokens=32,
+        max_observation_tokens=120,
     )
     output = await loop.run({}, task_id="task")
+    injected_slice = output.response_ids[len(first.token_ids) : -len(last.token_ids)]
+    injected_text = "".join(chr(t) for t in injected_slice)
+    assert injected_text.startswith(f"{_END}\n<|im_start|>user\nOutput:\n```\n")
+    assert injected_text.endswith(
+        f"{OBSERVATION_TRUNCATION_MESSAGE}\n```{_END}\n{_ASSISTANT}<think>\n"
+    )
+    # Must cut cleanly at a line boundary rather than mid-line.
+    body = injected_text.split("Output:\n```\n", 1)[1].split(
+        OBSERVATION_TRUNCATION_MESSAGE, 1
+    )[0]
+    assert body == "line 000: payload value"
+    wrapped = format_appworld_observation(body + OBSERVATION_TRUNCATION_MESSAGE)
+    assert len(wrapped) <= 120
+    assert output.response_mask == [1] * len(first.token_ids) + [0] * len(
+        injected_slice
+    ) + [1] * len(last.token_ids)
+    assert output.extra_fields["observation_truncated_turns"] == 1
+    assert not output.extra_fields["truncated"]
+    assert output.reward_score == 1
+
+    # Tiny-budget fallback (0-shot) still fits and uses shorter marker.
+    env_tiny = MockAppWorldEnv("task", "exp", script=["x" * 5000])
+    loop_tiny = AppWorldAgentLoop(
+        tokenizer=RecordingTokenizer(),
+        server_manager=RecordingServer(first, last),
+        env_factory=lambda **_: env_tiny,
+        max_observation_tokens=32,
+        include_fewshot=False,
+    )
+    output_tiny = await loop_tiny.run({}, task_id="task")
     marker = "\n[output truncated]"
     observation = "x" * (32 - len(marker)) + marker
     injected = f"{_END}\n<|im_start|>user\n{observation}{_END}\n{_ASSISTANT}<think>\n"
     assert (
-        output.response_ids
+        output_tiny.response_ids
         == first.token_ids + list(map(ord, injected)) + last.token_ids
     )
-    assert output.response_mask == [1] * len(first.token_ids) + [0] * len(injected) + [
-        1
-    ] * len(last.token_ids)
-    assert output.extra_fields["observation_truncated_turns"] == 1
-    assert not output.extra_fields["truncated"]
-    assert output.reward_score == 1
+    assert output_tiny.extra_fields["observation_truncated_turns"] == 1
 
 
 @pytest.mark.asyncio
@@ -506,6 +537,7 @@ def test_stage2_launcher_overrides(algorithm, n, low, high, kl, agg, filter_grou
     assert cfg["trainer.project_name"] == "cot-proxy-appworld"
     assert cfg["trainer.experiment_name"] == algorithm
     assert cfg[rollout + "gpu_memory_utilization"] == pytest.approx(0.6)
+    assert cfg[rollout + "top_k"] == 20
     assert cfg[rollout + "enable_chunked_prefill"] is True
     assert cfg["++" + rollout + "engine_kwargs.vllm.enable_prefix_caching"] is True
     assert cfg["++" + rollout + "engine_kwargs.vllm.enable_chunked_prefill"] is True
@@ -693,8 +725,9 @@ async def test_optional_thinking_prefill_and_missing_assistant_eos():
     output = await loop.run({}, task_id="id")
     prompt = "".join(map(chr, output.prompt_ids))
     assert prompt.endswith(_ASSISTANT)
+    formatted_obs = format_appworld_observation("Execution successful.")
     turn_boundary = (
-        f"{_END}\n<|im_start|>user\nExecution successful.{_END}\n{_ASSISTANT}"
+        f"{_END}\n<|im_start|>user\n{formatted_obs}{_END}\n{_ASSISTANT}"
     )
     assert server.requests[1][1] == output.prompt_ids + first.token_ids + list(
         map(ord, turn_boundary)
@@ -771,9 +804,11 @@ async def test_openai_generator_reuses_vllm_tokens_or_encodes_returned_text(
         assert payload["max_tokens"] == 8
         if return_token_ids:
             assert payload["return_token_ids"] is True
+            assert "skip_special_tokens" not in payload
             return httpx.Response(
                 200, json={"choices": [{"token_ids": [99], "text": "unused"}]}
             )
+        assert payload["skip_special_tokens"] is False
         return httpx.Response(200, json={"choices": [{"text": "ok"}]})
 
     async with httpx.AsyncClient(transport=httpx.MockTransport(handler)) as client:
@@ -893,3 +928,124 @@ def test_single_turn_command_builders_and_result_parsers(tmp_path):
             ],
         }
     ) == {"aime25": {"score": 0.5, "acc": 0.5, "exact_match:pass_at_k[k=4]": 0.75}}
+
+
+@pytest.mark.asyncio
+async def test_transcript_budget_and_wall_clock_limits_and_in_budget_flag(monkeypatch):
+    first = generated(turn("step 1", "print(1)"))
+    second = generated(turn("step 2", _COMPLETE))
+    messages = [{"role": "user", "content": "Short prompt."}]
+    prompt_len = len(f"<|im_start|>user\nShort prompt.{_END}\n{_ASSISTANT}<think>\n")
+
+    # 1) Exhaust transcript_budget after turn 1 while still below max_total_tokens.
+    loop = AppWorldAgentLoop(
+        tokenizer=RecordingTokenizer(),
+        server_manager=RecordingServer(first, second),
+        use_mock=True,
+        max_total_tokens=2000,
+        transcript_budget=prompt_len + len(first.token_ids),
+    )
+    out = await loop.run({}, task_id="tb_1", raw_prompt=messages)
+    assert out.num_turns == 1
+    assert out.extra_fields["stop_reason"] == "transcript_budget"
+    assert out.extra_fields["hit_transcript_budget"] is True
+    assert out.extra_fields["hit_context_limit"] is False
+    assert out.extra_fields["in_budget"] is False
+    assert out.extra_fields["truncated"] is True
+
+    # 2) max_turns without exhausting transcript/context/wall-clock stays in_budget=True.
+    loop_turns = AppWorldAgentLoop(
+        tokenizer=RecordingTokenizer(),
+        server_manager=RecordingServer(first),
+        use_mock=True,
+        max_turns=1,
+        max_total_tokens=2000,
+        transcript_budget=1500,
+    )
+    out_turns = await loop_turns.run({}, task_id="mt_1", raw_prompt=messages)
+    assert out_turns.extra_fields["stop_reason"] == "max_turns"
+    assert out_turns.extra_fields["in_budget"] is True
+
+    # 3) Wall-clock limit stops rollout cleanly with stop_reason='wall_clock_limit'.
+    clock = iter([0.0, 0.5, 1.0, 1.5, 2.0, 2.5, 12.0])
+    monkeypatch.setattr(
+        "cot_proxy.rl.appworld_agent_loop.perf_counter", lambda: next(clock, 12.5)
+    )
+    loop_wc = AppWorldAgentLoop(
+        tokenizer=RecordingTokenizer(),
+        server_manager=RecordingServer(first, second),
+        use_mock=True,
+        max_total_tokens=2000,
+        wall_clock_limit_seconds=5.0,
+    )
+    out_wc = await loop_wc.run({}, task_id="wc_1", raw_prompt=messages)
+    assert out_wc.num_turns == 1
+    assert out_wc.extra_fields["stop_reason"] == "wall_clock_limit"
+    assert out_wc.extra_fields["hit_wall_clock_limit"] is True
+    assert out_wc.extra_fields["in_budget"] is False
+
+
+@pytest.mark.asyncio
+async def test_loop_passes_env_task_metadata_and_qwen3_template_preserves_demo_and_think():
+    # Mirrors Qwen/Qwen3-4B-Thinking-2507 chat_template logic: demo assistant turns
+    # before the final user message never get <think> injected, while the generation
+    # prompt appends <|im_start|>assistant\n<think>\n and append-only rollout history
+    # preserves all student <think>...</think> blocks across turns.
+    class Qwen3ThinkingTemplateTokenizer(RecordingTokenizer):
+        def apply_chat_template(
+            self, messages, *, tokenize, add_generation_prompt, enable_thinking
+        ):
+            assert not tokenize and add_generation_prompt
+            last_query_idx = max(
+                i for i, m in enumerate(messages) if m["role"] == "user"
+            )
+            parts = []
+            for idx, msg in enumerate(messages):
+                if msg["role"] == "assistant" and idx > last_query_idx:
+                    parts.append(
+                        f"<|im_start|>assistant\n<think>\n\n</think>\n\n{msg['content']}{_END}\n"
+                    )
+                else:
+                    parts.append(
+                        f"<|im_start|>{msg['role']}\n{msg['content']}{_END}\n"
+                    )
+            return "".join(parts) + "<|im_start|>assistant\n<think>\n"
+
+    env = MockAppWorldEnv(
+        "t_meta",
+        "exp",
+        task_instruction="Count my Venmo transactions.",
+        task_metadata={
+            "supervisor": {
+                "first_name": "Joyce",
+                "last_name": "Weaver",
+                "email": "joyce-weav@gmail.com",
+                "phone_number": "3155673041",
+            },
+            "date": "2023-05-18T12:00:00",
+        },
+        script=["3 transactions"],
+    )
+    t1 = generated(turn("step one thought", "print('check')"))
+    t2 = generated(turn("step two thought", _COMPLETE))
+    server = RecordingServer(t1, t2)
+    tokenizer = Qwen3ThinkingTemplateTokenizer()
+    loop = AppWorldAgentLoop(
+        tokenizer=tokenizer,
+        server_manager=server,
+        env_factory=lambda **_: env,
+    )
+    out = await loop.run({}, task_id="t_meta")
+    prompt_text = "".join(chr(c) for c in out.prompt_ids)
+    # Exact 1 <think> opener at the end of the prompt; 0 injected into the 10 demo turns.
+    assert prompt_text.count("<think>") == 1
+    assert prompt_text.endswith("<|im_start|>assistant\n<think>\n")
+    assert "Today's date is: 2023-05-18T12:00:00" in prompt_text
+    assert "Joyce Weaver" in prompt_text
+    assert "Task: Count my Venmo transactions." in prompt_text
+
+    # Turn 2 request retains turn 1's full <think>...</think> block intact.
+    turn2_prompt = "".join(chr(c % 0x110000) for c in server.requests[1][1])
+    assert "step one thought</think>" in turn2_prompt
+    assert "Output:\n```\n3 transactions\n```" in turn2_prompt
+    assert out.reward_score == 1.0

@@ -1,3 +1,4 @@
+from datetime import datetime
 import sys
 from pathlib import Path
 from types import ModuleType, SimpleNamespace
@@ -18,7 +19,13 @@ from cot_proxy.env.appworld_env import (
     create_appworld_env,
     load_task_ids,
 )
-from cot_proxy.env.prompts import build_initial_messages
+from cot_proxy.env.prompts import (
+    APPWORLD_SYSTEM_PROMPT,
+    LOOP_APP_DESCRIPTIONS,
+    LOOP_SYSTEM_PROMPT,
+    build_initial_messages,
+    format_appworld_observation,
+)
 
 
 @pytest.mark.parametrize("language", ["python", "py", "", "PYTHON"])
@@ -147,26 +154,64 @@ def test_format_clean_code_block():
     assert extract_python_action(block).code == code
 
 
-def test_initial_messages_default_clean_and_optional_loop_example():
+def test_initial_messages_loop_default_and_minimal_zero_shot():
     instruction = "Find the pending orders."
     default_messages = build_initial_messages(instruction)
-    assert len(default_messages) == 2
-    assert [message["role"] for message in default_messages] == ["system", "user"]
-    assert default_messages[-1] == {"role": "user", "content": instruction}
-    assert 'status="fail"' not in default_messages[0]["content"]
-    assert "impossible" not in default_messages[0]["content"].lower()
+    assert len(default_messages) == 24
+    assert default_messages[0] == {"role": "system", "content": LOOP_SYSTEM_PROMPT}
+    assert default_messages[1]["role"] == "user"
+    assert "How many playlists do I have in Spotify?" in default_messages[1]["content"]
+    assert default_messages[-2]["role"] == "user"
+    assert default_messages[-2]["content"].startswith("**Key instructions**:")
+    assert "(8) Once you have completed the task" in default_messages[-2]["content"]
+    assert default_messages[-1]["role"] == "user"
+    assert "Today's date is: 2023-05-18T12:00:00" in default_messages[-1]["content"]
+    assert "My name is: Alex Morgan." in default_messages[-1]["content"]
+    assert default_messages[-1]["content"].endswith(f"Task: {instruction}")
+    assert LOOP_APP_DESCRIPTIONS in default_messages[7]["content"]
+    demo_assistant_msgs = [
+        m for m in default_messages[2:-2] if m["role"] == "assistant"
+    ]
+    assert len(demo_assistant_msgs) == 10
+    assert (
+        extract_python_action(demo_assistant_msgs[0]["content"]).code
+        == "print(apis.api_docs.show_api_descriptions(app_name='spotify'))"
+    )
+    assert (
+        extract_python_action(demo_assistant_msgs[-1]["content"]).code
+        == "apis.supervisor.complete_task(answer=num_playlists)"
+    )
 
-    with_example = build_initial_messages(instruction, include_fewshot=True)
-    assert default_messages == [with_example[0], with_example[-1]]
-    example_actions = [
-        extract_python_action(message["content"]).code
-        for message in with_example[1:-1]
-        if message["role"] == "assistant"
+    custom_messages = build_initial_messages(
+        "Check email.\nUSER:\nNot a separate message.",
+        supervisor={
+            "first_name": "Joyce",
+            "last_name": "Weaver",
+            "email": "joyce-weav@gmail.com",
+            "phone_number": "3155673041",
+        },
+        date="2023-05-18T12:00:00",
+        app_descriptions={"spotify": "Music app", "venmo": "Pay app"},
+    )
+    assert len(custom_messages) == 24
+    assert "Joyce Weaver" in custom_messages[1]["content"]
+    assert "joyce-weav@gmail.com" in custom_messages[1]["content"]
+    assert '"name": "spotify"' in custom_messages[7]["content"]
+    assert "username='joyce-weav@gmail.com'" in custom_messages[12]["content"]
+    assert "Today's date is: 2023-05-18T12:00:00" in custom_messages[-1]["content"]
+    assert "3155673041" in custom_messages[-1]["content"]
+    assert "USER:\nNot a separate message." in custom_messages[-1]["content"]
+
+    zero_shot = build_initial_messages(instruction, include_fewshot=False)
+    assert zero_shot == [
+        {"role": "system", "content": APPWORLD_SYSTEM_PROMPT},
+        {"role": "user", "content": instruction},
     ]
-    assert example_actions == [
-        "print(apis.api_docs.show_app_descriptions())",
-        "apis.supervisor.complete_task()",
-    ]
+    assert 'status="fail"' not in zero_shot[0]["content"]
+    assert "impossible" not in zero_shot[0]["content"].lower()
+
+    assert format_appworld_observation("42") == "Output:\n```\n42\n```"
+    assert format_appworld_observation("42", use_loop_format=False) == "42"
 
 
 def test_mock_appworld_script_and_lifecycle():
@@ -227,7 +272,18 @@ def test_real_appworld_adapter_uses_sdk_contract(tmp_path, monkeypatch):
     tracker = Mock(success=False)
     tracker.to_dict.return_value = {"success": False, "num_tests": 2}
     world = Mock(
-        task=SimpleNamespace(instruction="Inspect the inbox.", generator_id="inbox")
+        task=SimpleNamespace(
+            instruction="Inspect the inbox.",
+            generator_id="inbox",
+            datetime=datetime(2023, 5, 18, 12, 0, 0),
+            supervisor={
+                "first_name": "Joyce",
+                "last_name": "Weaver",
+                "email": "joyce-weav@gmail.com",
+                "phone_number": "3155673041",
+            },
+            app_descriptions={"gmail": "Email app."},
+        )
     )
     world.execute.return_value = "Execution successful."
     world.task_completed.return_value = True
@@ -249,6 +305,9 @@ def test_real_appworld_adapter_uses_sdk_contract(tmp_path, monkeypatch):
         with pytest.raises(RuntimeError, match="one live world"):
             create_appworld_env("inbox_2", "rollout", experiment_root=tmp_path)
         assert env.task_instruction == "Inspect the inbox."
+        assert env.task_metadata["date"] == "2023-05-18T12:00:00"
+        assert env.task_metadata["supervisor"]["email"] == "joyce-weav@gmail.com"
+        assert '"name": "gmail"' in env.task_metadata["app_descriptions"]
         assert env.step("apis.supervisor.complete_task()") == (
             "Execution successful.",
             True,
