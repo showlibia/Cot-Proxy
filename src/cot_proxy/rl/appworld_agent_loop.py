@@ -177,6 +177,8 @@ class AppWorldAgentLoop(AgentLoopBase):
         rollout_log_path: str | Path | None = None,
         rollout_log_mode: RolloutLogMode | None = None,
         on_rollout: Callable[[dict[str, Any]], None] | None = None,
+        unclosed_think_step_penalty: float = 0.0,
+        unclosed_think_max_penalty: float = 0.20,
         **verl_kwargs: Any,
     ) -> None:
         if (
@@ -193,6 +195,10 @@ class AppWorldAgentLoop(AgentLoopBase):
             raise ValueError("transcript_budget must be positive when set")
         if wall_clock_limit_seconds is not None and wall_clock_limit_seconds <= 0:
             raise ValueError("wall_clock_limit_seconds must be positive when set")
+        if not (0.0 <= unclosed_think_step_penalty <= 1.0):
+            raise ValueError("unclosed_think_step_penalty must lie in [0.0, 1.0]")
+        if not (0.0 <= unclosed_think_max_penalty < 1.0):
+            raise ValueError("unclosed_think_max_penalty must lie in [0.0, 1.0)")
         if tokenizer is None or server_manager is None:
             raise ValueError("AppWorld rollouts require a tokenizer and server manager")
         self.apply_chat_template_kwargs: dict[str, Any] = {}
@@ -214,6 +220,8 @@ class AppWorldAgentLoop(AgentLoopBase):
         self.max_observation_tokens = max_observation_tokens
         self.transcript_budget = transcript_budget
         self.wall_clock_limit_seconds = wall_clock_limit_seconds
+        self.unclosed_think_step_penalty = float(unclosed_think_step_penalty)
+        self.unclosed_think_max_penalty = float(unclosed_think_max_penalty)
         self.experiment_prefix = experiment_prefix
         self.enable_thinking = (
             self.apply_chat_template_kwargs.get("enable_thinking", True)
@@ -672,6 +680,16 @@ class AppWorldAgentLoop(AgentLoopBase):
             compute_score=perf_counter() - start_time,
         )
         tgc = compute_score("appworld", "", extra_info={"tgc": result.tgc})
+        reward_score = compute_score(
+            "appworld",
+            "",
+            extra_info={
+                "tgc": result.tgc,
+                "unclosed_think_turns": unclosed_think_turns,
+            },
+            unclosed_think_step_penalty=self.unclosed_think_step_penalty,
+            unclosed_think_max_penalty=self.unclosed_think_max_penalty,
+        )
         wall_clock_seconds = perf_counter() - rollout_start
         if completed:
             stop_reason = "completed"
@@ -749,7 +767,7 @@ class AppWorldAgentLoop(AgentLoopBase):
             response_ids=response_ids,
             response_mask=response_mask,
             response_logprobs=response_logprobs if response_ids else None,
-            reward_score=tgc,
+            reward_score=reward_score,
             metrics=metrics,
             num_turns=num_turns,
             extra_fields=extra_fields,

@@ -39,7 +39,8 @@ recipes:
       temperature: 0.9
   grpo:
     n_rollouts_per_task: 16
-    filter_groups_all_same: true  # symmetric GRPO with dynamic mixed-group filtering
+    norm_adv_by_std_in_grpo: false  # Dr.GRPO: center advantages without std scaling
+    filter_groups_all_same: true  # dynamic mixed-group filtering
   rloo:
     n_rollouts_per_task: 6
     norm_adv_by_std_in_grpo: false  # veRL's RLOO estimator uses unscaled returns

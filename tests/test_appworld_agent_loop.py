@@ -531,7 +531,9 @@ def test_stage2_launcher_overrides(algorithm, n, low, high, kl, agg, filter_grou
         and cfg[actor + "entropy_coeff"] == 0
     )
     assert cfg[actor + "loss_agg_mode"] == agg
-    assert cfg["algorithm.norm_adv_by_std_in_grpo"] == (algorithm != "rloo")
+    assert cfg["algorithm.norm_adv_by_std_in_grpo"] == (
+        algorithm not in ("rloo", "grpo")
+    )
     assert cfg.get("algorithm.filter_groups.enable", False) is filter_groups
     assert cfg["trainer.logger"] == ["console", "swanlab"]
     assert cfg["trainer.project_name"] == "cot-proxy-appworld"
@@ -1049,3 +1051,62 @@ async def test_loop_passes_env_task_metadata_and_qwen3_template_preserves_demo_a
     assert "step one thought</think>" in turn2_prompt
     assert "Output:\n```\n3 transactions\n```" in turn2_prompt
     assert out.reward_score == 1.0
+
+
+def test_compute_score_capped_unclosed_think_discount():
+    # Pure binary default (step_penalty=0) stays unchanged.
+    assert (
+        compute_score(
+            "appworld", "", extra_info={"tgc": 1.0, "unclosed_think_turns": 3}
+        )
+        == 1.0
+    )
+    # Passing rollout discounted by 0.05 per unclosed turn, capped at 0.20.
+    for unclosed, expected in [(0, 1.0), (1, 0.95), (2, 0.90), (4, 0.80), (9, 0.80)]:
+        score = compute_score(
+            "appworld",
+            "",
+            extra_info={"tgc": 1.0, "unclosed_think_turns": unclosed},
+            unclosed_think_step_penalty=0.05,
+            unclosed_think_max_penalty=0.20,
+        )
+        assert score == pytest.approx(expected)
+    # Failing rollout ALWAYS gets 0.0 regardless of unclosed turns.
+    for unclosed in (0, 1, 5):
+        score = compute_score(
+            "appworld",
+            "",
+            extra_info={"tgc": 0.0, "unclosed_think_turns": unclosed},
+            unclosed_think_step_penalty=0.05,
+            unclosed_think_max_penalty=0.20,
+        )
+        assert score == 0.0
+
+
+@pytest.mark.asyncio
+async def test_agent_loop_applies_unclosed_think_discount_only_to_reward_score():
+    import yaml
+
+    env = MockAppWorldEnv("t_disc", "exp", script=[])
+    # Turn 1 omits </think>; Turn 2 closes </think> and completes task cleanly.
+    t1 = generated(f"drafting code\n```python\nprint(1)\n```{_END}")
+    t2 = generated(turn("finish", _COMPLETE))
+    loop = AppWorldAgentLoop(
+        tokenizer=RecordingTokenizer(),
+        server_manager=RecordingServer(t1, t2),
+        env_factory=lambda **_: env,
+        include_fewshot=False,
+        unclosed_think_step_penalty=0.05,
+        unclosed_think_max_penalty=0.20,
+    )
+    out = await loop.run({}, task_id="t_disc")
+    assert out.extra_fields["tgc"] == 1.0
+    assert out.extra_fields["unclosed_think_turns"] == 1
+    assert out.reward_score == pytest.approx(0.95)
+
+    # Agent loop YAML ships with the Dr.GRPO capped discount enabled for RL.
+    yaml_agents = yaml.safe_load(
+        Path("configs/agent_loop_appworld.yaml").read_text(encoding="utf-8")
+    )
+    assert yaml_agents[0]["unclosed_think_step_penalty"] == pytest.approx(0.05)
+    assert yaml_agents[0]["unclosed_think_max_penalty"] == pytest.approx(0.20)
