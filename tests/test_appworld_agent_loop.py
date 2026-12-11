@@ -472,6 +472,13 @@ def _bash():
 def _clean_stage2_env(**overrides):
     env = dict(os.environ)
     for key in (
+        "MAX_PROMPT_LENGTH",
+        "CHECKPOINT_ROOT",
+        "TRAIN_BATCH_SIZE",
+        "GEN_BATCH_SIZE",
+        "N_ROLLOUTS",
+        "FILTER_GROUPS",
+        "ROLLOUT_GPU_MEM_UTIL",
         "RL_LOGGER",
         "PROJECT_NAME",
         "EXPERIMENT_NAME",
@@ -540,6 +547,13 @@ def test_stage2_launcher_overrides(algorithm, n, low, high, kl, agg, filter_grou
     assert cfg["trainer.experiment_name"] == algorithm
     assert cfg[rollout + "gpu_memory_utilization"] == pytest.approx(0.6)
     assert cfg[rollout + "top_k"] == 20
+    assert cfg[rollout + "val_kwargs.do_sample"] is True
+    assert cfg[rollout + "val_kwargs.temperature"] == pytest.approx(
+        0.9 if algorithm == "canopy" else 0.8
+    )
+    assert cfg[rollout + "val_kwargs.top_p"] == pytest.approx(0.95)
+    assert cfg[rollout + "val_kwargs.top_k"] == 20
+    assert cfg[actor + "entropy_from_logits_with_chunking"] is True
     assert cfg[rollout + "enable_chunked_prefill"] is True
     assert cfg["++" + rollout + "engine_kwargs.vllm.enable_prefix_caching"] is True
     assert cfg["++" + rollout + "engine_kwargs.vllm.enable_chunked_prefill"] is True
@@ -1110,3 +1124,79 @@ async def test_agent_loop_applies_unclosed_think_discount_only_to_reward_score()
     )
     assert yaml_agents[0]["unclosed_think_step_penalty"] == pytest.approx(0.05)
     assert yaml_agents[0]["unclosed_think_max_penalty"] == pytest.approx(0.20)
+
+
+def test_stage2_launcher_defaults_max_prompt_length_and_checkpoint_root():
+    env = _clean_stage2_env(ALGORITHM="grpo")
+    output = subprocess.check_output(
+        [_bash(), "scripts/06_train_rl_verl_dapo.sh", "--print-overrides"],
+        env=env,
+        text=True,
+    )
+    cfg = {
+        k: json.loads(v)
+        for k, v in (line.split("=", 1) for line in output.splitlines())
+    }
+    assert cfg["data.max_prompt_length"] == 6144
+    assert cfg["data.max_response_length"] == 32768
+    assert cfg["actor_rollout_ref.rollout.max_model_len"] == 38912
+    assert cfg["actor_rollout_ref.actor.ppo_max_token_len_per_gpu"] == 38912
+    assert Path(cfg["trainer.default_local_dir"]).as_posix() == "checkpoints/rl/grpo"
+
+    override_env = _clean_stage2_env(
+        ALGORITHM="grpo",
+        MAX_PROMPT_LENGTH="4096",
+        CHECKPOINT_ROOT="custom_ckpts/rl_v2",
+    )
+    override_out = subprocess.check_output(
+        [_bash(), "scripts/06_train_rl_verl_dapo.sh", "--print-overrides"],
+        env=override_env,
+        text=True,
+    )
+    override_cfg = {
+        k: json.loads(v)
+        for k, v in (line.split("=", 1) for line in override_out.splitlines())
+    }
+    assert override_cfg["data.max_prompt_length"] == 4096
+    assert override_cfg["actor_rollout_ref.rollout.max_model_len"] == 36864
+    assert override_cfg["actor_rollout_ref.actor.ppo_max_token_len_per_gpu"] == 36864
+    assert (
+        Path(override_cfg["trainer.default_local_dir"]).as_posix()
+        == "custom_ckpts/rl_v2/grpo"
+    )
+
+    bad_env = _clean_stage2_env(ALGORITHM="grpo", MAX_PROMPT_LENGTH="0")
+    bad_result = subprocess.run(
+        [_bash(), "scripts/06_train_rl_verl_dapo.sh", "--print-overrides"],
+        env=bad_env,
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    assert bad_result.returncode != 0
+    assert "MAX_PROMPT_LENGTH" in bad_result.stderr
+
+
+@pytest.mark.asyncio
+async def test_agent_loop_forwards_rollout_top_k_for_sampling_but_not_greedy():
+    server = RecordingServer(generated(turn("ok", _COMPLETE)))
+    loop = AppWorldAgentLoop(
+        tokenizer=RecordingTokenizer(),
+        server_manager=server,
+        env_factory=lambda **_: MockAppWorldEnv("t_topk", "exp", script=[]),
+        include_fewshot=False,
+    )
+    loop.rollout_config = SimpleNamespace(top_k=20)
+    await loop.run({"temperature": 0.8, "top_p": 0.95}, task_id="t_topk")
+    assert server.requests[0][2]["top_k"] == 20
+
+    # Greedy (temperature=0) leaves top_k unset; explicit top_k is preserved.
+    greedy_server = RecordingServer(generated(turn("ok", _COMPLETE)))
+    loop.server_manager = greedy_server
+    await loop.run({"temperature": 0, "top_p": 1.0}, task_id="t_topk")
+    assert "top_k" not in greedy_server.requests[0][2]
+
+    explicit_server = RecordingServer(generated(turn("ok", _COMPLETE)))
+    loop.server_manager = explicit_server
+    await loop.run({"temperature": 0.8, "top_k": 50}, task_id="t_topk")
+    assert explicit_server.requests[0][2]["top_k"] == 50

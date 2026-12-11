@@ -25,6 +25,7 @@ rollout_log_root: outputs/rl  # veRL rollout_data_dir and validation_data_dir ro
 logger: [console, swanlab]
 project_name: cot-proxy-appworld
 experiment_name: null  # defaults to algorithm (e.g. dapo, grpo)
+max_prompt_length: 6144  # fits LOOP 1-shot AppWorld prompts (~2.5k-4k tokens); 6144 + 32768 = 38912 <= 40960
 max_response_length: 32768  # veRL response tensor, including intervening observations
 
 recipes:

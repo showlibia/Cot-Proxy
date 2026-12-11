@@ -2,7 +2,7 @@
 # Stage 2 full-parameter AppWorld RL. Run from the checkout on a Linux CUDA node.
 # ALGORITHM=dapo VERL_ROOT=/path/to/verl NPROC_PER_NODE=8 bash scripts/06_train_rl_verl_dapo.sh
 # ALGORITHM=grpo bash scripts/06_train_rl_verl_dapo.sh trainer.total_training_steps=2
-# CONFIG_PATH, MODEL_PATH, TRAIN_PARQUET, VAL_PARQUET, RL_LOGGER, PROJECT_NAME and EXPERIMENT_NAME override defaults.
+# CONFIG_PATH, MODEL_PATH, TRAIN_PARQUET, VAL_PARQUET, CHECKPOINT_ROOT, MAX_PROMPT_LENGTH, RL_LOGGER, PROJECT_NAME and EXPERIMENT_NAME override defaults.
 # Additional arguments are passed to Hydra.
 set -euo pipefail
 
@@ -32,7 +32,14 @@ agent_name = config["agent_loop_name"]
 agents = yaml.safe_load(agent_config.read_text(encoding="utf-8"))
 agent = next(item for item in agents if item["name"] == agent_name)
 response_length = config.get("max_response_length", agent["max_total_tokens"])
-prompt_length = int(os.getenv("MAX_PROMPT_LENGTH", "2048"))
+raw_prompt_length = os.getenv("MAX_PROMPT_LENGTH")
+prompt_length = (
+    int(raw_prompt_length)
+    if raw_prompt_length is not None and raw_prompt_length.strip()
+    else int(config.get("max_prompt_length", 6144))
+)
+if prompt_length < 1:
+    raise SystemExit("MAX_PROMPT_LENGTH must be positive.")
 train_batch = int(os.getenv("TRAIN_BATCH_SIZE", "8"))
 if os.getenv("N_ROLLOUTS"):
     config["n_rollouts_per_task"] = int(os.environ["N_ROLLOUTS"])
@@ -81,6 +88,12 @@ gpu_mem_util = (
 )
 if not (0.0 < gpu_mem_util <= 1.0):
     raise SystemExit("ROLLOUT_GPU_MEM_UTIL must be in (0, 1].")
+raw_checkpoint_root = os.getenv("CHECKPOINT_ROOT")
+checkpoint_root = (
+    raw_checkpoint_root.strip()
+    if raw_checkpoint_root is not None and raw_checkpoint_root.strip()
+    else config["checkpoint_root"]
+)
 actor_prefix = "actor_rollout_ref.actor"
 rollout_prefix = "actor_rollout_ref.rollout"
 overrides = {
@@ -114,11 +127,15 @@ overrides = {
     f"{actor_prefix}.ppo_epochs": config.get("ppo_epochs", 1),
     f"{actor_prefix}.use_dynamic_bsz": True,
     f"{actor_prefix}.ppo_max_token_len_per_gpu": prompt_length + response_length,
+    f"{actor_prefix}.entropy_from_logits_with_chunking": True,
     f"{rollout_prefix}.name": rollout["name"],
     f"{rollout_prefix}.mode": rollout["mode"],
     f"{rollout_prefix}.n": config["n_rollouts_per_task"],
     f"{rollout_prefix}.temperature": rollout["temperature"],
     f"{rollout_prefix}.top_p": rollout["top_p"],
+    f"{rollout_prefix}.val_kwargs.do_sample": True,
+    f"{rollout_prefix}.val_kwargs.temperature": rollout["temperature"],
+    f"{rollout_prefix}.val_kwargs.top_p": rollout["top_p"],
     f"{rollout_prefix}.gpu_memory_utilization": gpu_mem_util,
     f"{rollout_prefix}.tensor_model_parallel_size": int(os.getenv("ROLLOUT_TP_SIZE", "1")),
     f"{rollout_prefix}.max_model_len": prompt_length + response_length,
@@ -132,12 +149,13 @@ overrides = {
     "trainer.logger": loggers,
     "trainer.project_name": project_name,
     "trainer.experiment_name": experiment_name,
-    "trainer.default_local_dir": str(Path(config["checkpoint_root"]) / algorithm),
+    "trainer.default_local_dir": str(Path(checkpoint_root) / algorithm),
     "trainer.save_freq": 10,
     "trainer.test_freq": 10,
 }
 if "top_k" in rollout and rollout["top_k"] is not None:
     overrides[f"{rollout_prefix}.top_k"] = int(rollout["top_k"])
+    overrides[f"{rollout_prefix}.val_kwargs.top_k"] = int(rollout["top_k"])
 raw_keep = os.getenv("MAX_CKPT_TO_KEEP")
 keep_ckpt = (
     config.get("max_actor_ckpt_to_keep")

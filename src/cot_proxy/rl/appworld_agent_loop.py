@@ -507,6 +507,14 @@ class AppWorldAgentLoop(AgentLoopBase):
         turn_params = dict(sampling_params)
         requested_cap = turn_params.pop("max_tokens", None)
         max_new_tokens = turn_params.pop("max_new_tokens", None)
+        rollout_top_k = getattr(self.rollout_config, "top_k", None)
+        if (
+            "top_k" not in turn_params
+            and rollout_top_k is not None
+            and int(rollout_top_k) > 0
+            and turn_params.get("temperature", 1.0) != 0
+        ):
+            turn_params["top_k"] = int(rollout_top_k)
         turn_cap = min(
             cap
             for cap in (
