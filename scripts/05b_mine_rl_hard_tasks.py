@@ -119,6 +119,7 @@ async def _run_multi_rollout_probe(
     sampling_params = {
         "temperature": args.temperature,
         "top_p": args.top_p,
+        "top_k": args.top_k,
     }
 
     async def _run_with_loops(
@@ -323,6 +324,7 @@ def build_parser() -> argparse.ArgumentParser:
     parser.add_argument("--max-observation-tokens", type=int, default=3000)
     parser.add_argument("--temperature", type=float, default=0.8)
     parser.add_argument("--top-p", type=float, default=0.95)
+    parser.add_argument("--top-k", type=int, default=20)
     parser.add_argument(
         "--drop-pass-rate-at-or-above",
         type=float,
@@ -403,6 +405,7 @@ def main(argv: Sequence[str] | None = None) -> None:
         "rollouts_per_task": args.rollouts_per_task,
         "temperature": args.temperature,
         "top_p": args.top_p,
+        "top_k": args.top_k,
         "drop_pass_rate_at_or_above": args.drop_pass_rate_at_or_above,
         "min_pass_rate": args.min_pass_rate,
         "num_candidate_tasks": len(candidate_ids),
