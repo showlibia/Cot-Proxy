@@ -46,17 +46,20 @@ def compute_score(
     if (
         isinstance(step_penalty, Real)
         and not isinstance(step_penalty, bool)
-        and float(step_penalty) > 0.0
+        and 0 < step_penalty <= 1
         and isinstance(unclosed, Real)
         and not isinstance(unclosed, bool)
-        and int(unclosed) > 0
+        and 0 < unclosed < float("inf")
+        and unclosed == int(unclosed)
     ):
         cap = (
             float(max_penalty)
-            if isinstance(max_penalty, Real) and not isinstance(max_penalty, bool)
+            if isinstance(max_penalty, Real)
+            and not isinstance(max_penalty, bool)
+            and 0 <= max_penalty < 1
             else DEFAULT_UNCLOSED_THINK_MAX_PENALTY
         )
-        discount = min(float(step_penalty) * int(unclosed), max(0.0, cap))
+        discount = min(float(step_penalty) * int(unclosed), cap)
         score = max(0.0, score - discount)
     return score
 

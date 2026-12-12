@@ -2,6 +2,8 @@
 
 import ast
 import json
+import logging
+import math
 import os
 from abc import ABC, abstractmethod
 from collections.abc import Mapping, Sequence
@@ -14,6 +16,12 @@ from typing import Any, Self
 from urllib.parse import urlsplit
 
 import httpx
+
+logger = logging.getLogger(__name__)
+
+# The local SDK implements execution timeouts with SIGALRM. Remote workers
+# run on Linux even when the HTTP client runs on Windows.
+_LOCAL_TIMEOUT = None if os.name == "nt" else 60
 
 
 @dataclass(frozen=True)
@@ -81,6 +89,7 @@ class RealAppWorldEnv(BaseAppWorldEnv):
         *,
         experiment_root: str | Path = "outputs/appworld",
         max_interactions: int = 50,
+        timeout_seconds: int | None = _LOCAL_TIMEOUT,
         **world_options: Any,
     ) -> None:
         from appworld import AppWorld
@@ -106,13 +115,18 @@ class RealAppWorldEnv(BaseAppWorldEnv):
                 task_id=task_id,
                 experiment_name=str(self.experiment_dir),
                 max_interactions=max_interactions,
+                timeout_seconds=timeout_seconds,
                 **world_options,
             )
         except BaseException:
             self._world_lock.release()
             raise
-        self._task_metadata = _extract_task_object_context(self._world.task)
         self.closed = False
+        try:
+            self._task_metadata = _extract_task_object_context(self._world.task)
+        except BaseException:
+            self.close()
+            raise
 
     @property
     def task_instruction(self) -> str:
@@ -214,7 +228,8 @@ class RemoteAppWorldEnv(BaseAppWorldEnv):
         *,
         remote_environment_url: str,
         max_interactions: int = 50,
-        timeout_seconds: float = 120.0,
+        timeout_seconds: int | None = 60,
+        request_timeout: float | None = None,
         transport: httpx.BaseTransport | None = None,
         appworld_root: str | Path | None = None,
         **world_options: Any,
@@ -222,9 +237,15 @@ class RemoteAppWorldEnv(BaseAppWorldEnv):
         self.task_id = task_id
         self.experiment_name = experiment_name
         self.base_url = remote_environment_url.rstrip("/")
+        # AppWorld interrupts each execution. HTTP still needs a finite deadline
+        # when that interrupt is disabled or the worker stops responding.
+        if request_timeout is None:
+            request_timeout = max(float(timeout_seconds or 60) + 30.0, 90.0)
+        if not math.isfinite(request_timeout) or request_timeout <= 0:
+            raise ValueError("request_timeout must be finite and positive")
         self._client = httpx.Client(
             base_url=self.base_url,
-            timeout=timeout_seconds,
+            timeout=httpx.Timeout(request_timeout, connect=min(5.0, request_timeout)),
             transport=transport,
             trust_env=urlsplit(self.base_url).hostname
             not in {"127.0.0.1", "localhost", "::1"},
@@ -233,6 +254,7 @@ class RemoteAppWorldEnv(BaseAppWorldEnv):
             "task_id": task_id,
             "experiment_name": experiment_name,
             "max_interactions": max_interactions,
+            "timeout_seconds": timeout_seconds,
             **world_options,
         }
         try:
@@ -243,11 +265,14 @@ class RemoteAppWorldEnv(BaseAppWorldEnv):
         except BaseException:
             self._client.close()
             raise
-        metadata = load_task_prompt_context(task_id, appworld_root=appworld_root)
-        if isinstance(data, Mapping):
-            metadata.update(_extract_prompt_context(data))
-        self._task_metadata = metadata
         self.closed = False
+        try:
+            metadata = load_task_prompt_context(task_id, appworld_root=appworld_root)
+            metadata.update(_extract_prompt_context(data))
+            self._task_metadata = metadata
+        except BaseException:
+            self.close()
+            raise
 
     def _post(self, path: str, payload: dict[str, Any]) -> Any:
         self._require_open()
@@ -284,10 +309,17 @@ class RemoteAppWorldEnv(BaseAppWorldEnv):
         self.closed = True
         try:
             self._client.post(
-                "/close", json={"task_id": self.task_id}
+                "/close", json={"task_id": self.task_id}, timeout=15.0
             ).raise_for_status()
+        except (httpx.HTTPError, TimeoutError, OSError) as exc:
+            logger.warning("AppWorld /close failed for %s: %s", self.task_id, exc)
         finally:
-            self._client.close()
+            try:
+                self._client.close()
+            except (httpx.HTTPError, TimeoutError, OSError) as exc:
+                logger.warning(
+                    "AppWorld client close failed for %s: %s", self.task_id, exc
+                )
 
 
 def create_appworld_env(

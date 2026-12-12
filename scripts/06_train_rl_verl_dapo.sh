@@ -150,8 +150,8 @@ overrides = {
     "trainer.project_name": project_name,
     "trainer.experiment_name": experiment_name,
     "trainer.default_local_dir": str(Path(checkpoint_root) / algorithm),
-    "trainer.save_freq": 10,
-    "trainer.test_freq": 10,
+    "trainer.save_freq": int(os.getenv("SAVE_FREQ", config.get("save_freq", 10))),
+    "trainer.test_freq": int(os.getenv("TEST_FREQ", config.get("test_freq", 10))),
 }
 if "top_k" in rollout and rollout["top_k"] is not None:
     overrides[f"{rollout_prefix}.top_k"] = int(rollout["top_k"])
@@ -270,10 +270,23 @@ with TemporaryDirectory(prefix="cot-proxy-dapo-") as directory:
     if source.count(assignment) != 1:
         raise SystemExit("The DAPO recipe differs from the veRL v0.7.0 source checkout.")
     guarded = '\n        if "response_mask" not in batch.batch:\n    ' + assignment[1:]
-    trainer.write_text(
-        source.replace(assignment, guarded),
-        encoding="utf-8",
-    )
+    source = source.replace(assignment, guarded)
+    # A masked infrastructure failure would turn an all-pass group into
+    # apparent reward variance and shift every healthy sibling's advantage.
+    # Drop the whole UID before counting prompts to keep fixed group sizes.
+    count = "                        num_prompt_in_batch += len(kept_prompt_uids)"
+    if source.count(count) != 1:
+        raise SystemExit("Unsupported veRL DAPO group filter. Expected v0.7.0.")
+    exclude_masked = """                        invalid_uids = {
+                            uid for uid, tokens in zip(
+                                new_batch.non_tensor_batch["uid"],
+                                new_batch.non_tensor_batch["action_tokens"],
+                                strict=True,
+                            ) if tokens == 0
+                        }
+                        kept_prompt_uids = [uid for uid in kept_prompt_uids if uid not in invalid_uids]
+"""
+    trainer.write_text(source.replace(count, exclude_masked + count), encoding="utf-8")
     # Child Ray processes inherit the overlay import path.
     pythonpath = os.pathsep.join([directory, os.environ["PYTHONPATH"]])
     env = {**os.environ, "PYTHONPATH": pythonpath}

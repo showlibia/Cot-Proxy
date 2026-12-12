@@ -1,6 +1,7 @@
 """Token-in-token-out rollouts for the Qwen ChatML AppWorld policy."""
 
 import asyncio
+import logging
 import os
 import re
 import threading
@@ -14,8 +15,10 @@ from typing import Any, Literal
 from uuid import uuid4
 from weakref import WeakValueDictionary
 
+import httpx
+
 from ..env.action_parser import detect_summary_leakage, extract_python_action
-from ..env.appworld_env import BaseAppWorldEnv, create_appworld_env
+from ..env.appworld_env import AppWorldEvalResult, BaseAppWorldEnv, create_appworld_env
 from ..env.prompts import (
     OBSERVATION_TRUNCATION_MESSAGE,
     build_initial_messages,
@@ -55,6 +58,7 @@ except ModuleNotFoundError as exc:
         extra_fields: dict[str, Any] = field(default_factory=dict)
 
 
+logger = logging.getLogger(__name__)
 _TURN_END = "<|im_end|>"
 _ASSISTANT_HEADER = "<|im_start|>assistant\n"
 _THINK_START = "<think>"
@@ -70,6 +74,9 @@ RolloutLogMode = Literal["off", "failures_only", "all"]
 _REMOTE_POOLS: WeakValueDictionary[tuple, asyncio.Queue[str]] = WeakValueDictionary()
 _LOG_LOCKS: dict[Path, threading.Lock] = {}
 _LOG_LOCKS_GUARD = threading.Lock()
+_EXECUTION_TIMEOUT = re.compile(
+    r"Execution failed\. Traceback:\n(?:Exception: )?Execution timed out after \d+ seconds\."
+)
 _TRACEBACK_MARKERS = ("Traceback (most recent call last):", "Execution failed.")
 
 
@@ -124,7 +131,12 @@ async def _world_call(remote: bool, fn: Callable, *args: Any, **kwargs: Any) -> 
             await asyncio.shield(pending)
         except asyncio.CancelledError:
             cancelled = True
+        except Exception:
+            if not cancelled:
+                raise
     if cancelled:
+        if not pending.cancelled():
+            pending.exception()  # drain a raced HTTP failure without losing cancellation
         raise asyncio.CancelledError
     return pending.result()
 
@@ -408,12 +420,23 @@ class AppWorldAgentLoop(AgentLoopBase):
                 for url in self.remote_urls:
                     pool.put_nowait(url)
             url = await pool.get()
+            cooldown = False
             try:
-                return await self._run_task(
+                output = await self._run_task(
                     task_id, scenario_id, raw_prompt, sampling_params, url
                 )
+                cooldown = (
+                    len(self.remote_urls) > 1
+                    and output.extra_fields["sandbox_error"] is not None
+                )
+                return output
             finally:
-                pool.put_nowait(url)
+                if cooldown:
+                    # Avoid a fast-failing port consuming every queued sample
+                    # while the other leases are still executing their first turn.
+                    asyncio.get_running_loop().call_later(10.0, pool.put_nowait, url)
+                else:
+                    pool.put_nowait(url)
         if self._serialize_worlds:
             lock = _WORLD_LOCKS.setdefault(asyncio.get_running_loop(), asyncio.Lock())
             async with lock:
@@ -441,54 +464,119 @@ class AppWorldAgentLoop(AgentLoopBase):
             stack.callback(world.close)
             return world
 
+        env = None
+        error = None
+        messages = list(raw_prompt) if raw_prompt is not None else None
         try:
-            env = await _world_call(bool(url), open_world)
-            metadata = getattr(env, "task_metadata", None) or {}
-            messages = (
-                list(raw_prompt)
-                if raw_prompt is not None
-                else build_initial_messages(
-                    env.task_instruction,
-                    self.include_fewshot,
-                    supervisor=metadata.get("supervisor"),
-                    date=metadata.get("date"),
-                    app_descriptions=metadata.get("app_descriptions"),
-                )
+            try:
+                for attempt in range(3):
+                    try:
+                        env = await _world_call(bool(url), open_world)
+                        break
+                    except (httpx.ConnectError, httpx.ConnectTimeout, ConnectionError):
+                        if not url or attempt == 2:
+                            raise
+                        # Only retry initialization, never replay a model action.
+                        await asyncio.sleep(0.25 * (2**attempt))
+                if messages is None:
+                    metadata = getattr(env, "task_metadata", None) or {}
+                    messages = build_initial_messages(
+                        env.task_instruction,
+                        self.include_fewshot,
+                        supervisor=metadata.get("supervisor"),
+                        date=metadata.get("date"),
+                        app_descriptions=metadata.get("app_descriptions"),
+                    )
+            except Exception as exc:
+                error = exc
+            return await self._rollout(
+                env,
+                task_id,
+                experiment_name,
+                scenario_id,
+                messages,
+                sampling_params,
+                error,
             )
-            return await self._rollout(env, scenario_id, messages, sampling_params)
         finally:
-            await _world_call(bool(url), stack.close)
+            try:
+                await _world_call(bool(url), stack.close)
+            except Exception:
+                # An already-scored rollout stays valid even if teardown fails.
+                logger.warning(
+                    "AppWorld teardown failed for %s", task_id, exc_info=True
+                )
+
+    def _record_rollout(self, record: dict[str, Any]) -> None:
+        if self.on_rollout is not None:
+            self.on_rollout(record)
+        if (
+            self.rollout_log_path is not None
+            and self.rollout_log_mode != "off"
+            and (self.rollout_log_mode == "all" or record["tgc"] < 1.0)
+        ):
+            try:
+                with _log_lock_for(self.rollout_log_path):
+                    append_jsonl(self.rollout_log_path, record)
+            except OSError as exc:
+                logger.warning("Could not append AppWorld rollout: %s", exc)
 
     async def _rollout(
         self,
-        env: BaseAppWorldEnv,
+        env: BaseAppWorldEnv | None,
+        task_id: str,
+        experiment_name: str,
         scenario_id: str | None,
-        messages: list[dict[str, str]],
+        messages: list[dict[str, str]] | None,
         sampling_params: dict[str, Any],
+        error: Exception | None,
     ) -> AgentLoopOutput:
-        prompt_ids, think_prefill = self._initial_prompt(messages)
+        dummy = getattr(self.tokenizer, "eos_token_id", None)
+        if dummy is None:
+            dummy = getattr(self.tokenizer, "pad_token_id", None) or 0
+        prompt_ids, think_prefill = (
+            self._initial_prompt(messages) if messages is not None else ([dummy], "")
+        )
         opens_thinking = bool(think_prefill and _THINK_END not in think_prefill)
         prompt_limit = getattr(self.rollout_config, "prompt_length", None)
-        if prompt_limit is not None and len(prompt_ids) > prompt_limit:
-            raise ValueError(
-                f"AppWorld prompt exceeds verl prompt_length={prompt_limit}"
-            )
         context_limit = getattr(self.rollout_config, "max_model_len", None)
         total_tokens = min(
             self.max_total_tokens, context_limit or self.max_total_tokens
         )
         response_limit = getattr(self.rollout_config, "response_length", total_tokens)
-        budget = min(total_tokens - len(prompt_ids), response_limit)
+        if (
+            total_tokens < 2
+            or response_limit < 1
+            or (prompt_limit is not None and prompt_limit < 1)
+        ):
+            raise ValueError("AppWorld requires room for a prompt and a response token")
+        prompt_cap = min(prompt_limit or total_tokens, total_tokens - 1)
+        overlong = len(prompt_ids) > prompt_cap
+        if overlong:
+            # Keep the diagnostic row pad-safe. Never train on a truncated task.
+            prompt_ids = prompt_ids[-prompt_cap:]
+        budget = 0 if overlong else min(total_tokens - len(prompt_ids), response_limit)
         start_ids, end_ids = self._encode(_THINK_START), self._encode(_THINK_END)
         response_ids: list[int] = []
         response_mask: list[int] = []
-        response_logprobs: list[float] | None = []
+        # veRL v0.7.0 passes this bool for the entire batch and checks row 0
+        # before torch.cat. Standalone generators may omit the flag.
+        want_probs = sampling_params.get(
+            "logprobs", getattr(self.rollout_config, "calculate_log_probs", None)
+        )
+        response_logprobs: list[float] | None = [] if want_probs is not False else None
+        missing_probs = False
         num_turns = 0
         think_chars = think_tokens = num_think_blocks = 0
         leaked = False
         generate_time = action_time = 0.0
         remote = bool(self.remote_urls)
-        completed = await _world_call(remote, env.task_completed)
+        completed = False
+        if error is None and not overlong:
+            try:
+                completed = await _world_call(remote, env.task_completed)
+            except Exception as exc:
+                error = exc
         rollout_start = perf_counter()
         observation_truncated_turns = unclosed_think_turns = format_error_turns = 0
         traceback_turns = 0
@@ -530,7 +618,8 @@ class AppWorldAgentLoop(AgentLoopBase):
             )
 
         while (
-            not completed
+            error is None
+            and not completed
             and num_turns < self.max_turns
             and len(response_ids) < budget
             and not hit_transcript_budget
@@ -565,14 +654,16 @@ class AppWorldAgentLoop(AgentLoopBase):
             response_ids.extend(generated_ids)
             response_mask.extend([1] * len(generated_ids))
             logprobs = getattr(generation, "log_probs", None)
-            if logprobs is None:
-                response_logprobs = None
-            elif response_logprobs is not None:
-                if len(logprobs) != len(generated_ids):
-                    raise ValueError(
-                        "Generation log probabilities do not align with token IDs"
-                    )
-                response_logprobs.extend(logprobs)
+            if response_logprobs is not None:
+                if logprobs is None and want_probs is None:
+                    response_logprobs = None
+                elif logprobs is None or len(logprobs) != len(generated_ids):
+                    # Never supply invented probabilities for trainable tokens.
+                    missing_probs = True
+                    response_logprobs.extend([0.0] * len(generated_ids))
+                    break
+                else:
+                    response_logprobs.extend(logprobs)
 
             generated_text = self.tokenizer.decode(
                 generated_ids, skip_special_tokens=False
@@ -606,7 +697,14 @@ class AppWorldAgentLoop(AgentLoopBase):
                 code = extract_python_action(action_text).code
             if code:
                 start_time = perf_counter()
-                observation, completed = await _world_call(remote, env.step, code)
+                try:
+                    observation, completed = await _world_call(remote, env.step, code)
+                    # SDK execution timeouts can also arrive in an HTTP 200 body.
+                    if _EXECUTION_TIMEOUT.fullmatch(observation.strip()):
+                        raise TimeoutError(observation)
+                except Exception as exc:
+                    error = exc
+                    observation = str(exc)
                 action_time += perf_counter() - start_time
                 had_traceback = any(
                     marker in observation for marker in _TRACEBACK_MARKERS
@@ -633,7 +731,8 @@ class AppWorldAgentLoop(AgentLoopBase):
             clipped = False
             observation_ids: list[int] = []
             if not (
-                completed
+                error is not None
+                or completed
                 or num_turns == self.max_turns
                 or hit_context_limit
                 or hit_transcript_budget
@@ -666,7 +765,8 @@ class AppWorldAgentLoop(AgentLoopBase):
                     }
                 )
             if (
-                completed
+                error is not None
+                or completed
                 or num_turns == self.max_turns
                 or hit_context_limit
                 or hit_transcript_budget
@@ -681,7 +781,22 @@ class AppWorldAgentLoop(AgentLoopBase):
                 response_logprobs.extend([0.0] * len(observation_ids))
 
         start_time = perf_counter()
-        result = await _world_call(remote, env.evaluate)
+        result = AppWorldEvalResult(0.0, 0.0, False)
+        if error is None and response_ids and not missing_probs:
+            try:
+                result = await _world_call(remote, env.evaluate)
+            except Exception as exc:
+                error = exc
+        if error is not None or missing_probs:
+            # Infrastructure failures must not penalize the sampled prefix.
+            response_mask = [0] * len(response_ids)
+            completed = False
+        if not response_ids:
+            # _postprocess indexes the final *attended* response token for rm_scores.
+            response_ids = [dummy]
+            response_mask = [0]
+            if response_logprobs is not None:
+                response_logprobs = [0.0]
         metrics = AgentLoopMetrics(
             generate_sequences=generate_time,
             tool_calls=action_time,
@@ -699,7 +814,17 @@ class AppWorldAgentLoop(AgentLoopBase):
             unclosed_think_max_penalty=self.unclosed_think_max_penalty,
         )
         wall_clock_seconds = perf_counter() - rollout_start
-        if completed:
+        if error is not None:
+            stop_reason = (
+                "sandbox_timeout"
+                if isinstance(error, (httpx.TimeoutException, TimeoutError))
+                else "sandbox_error"
+            )
+            logger.warning("AppWorld %s for %s: %s", stop_reason, task_id, error)
+        elif missing_probs:
+            stop_reason = "missing_logprobs"
+            logger.warning("Missing or misaligned rollout logprobs for %s", task_id)
+        elif completed:
             stop_reason = "completed"
         elif empty_generation:
             stop_reason = "empty_generation"
@@ -714,7 +839,11 @@ class AppWorldAgentLoop(AgentLoopBase):
         else:
             stop_reason = "stopped"
         in_budget = not (
-            hit_transcript_budget or hit_context_limit or hit_wall_clock_limit
+            hit_transcript_budget
+            or hit_context_limit
+            or hit_wall_clock_limit
+            or error is not None
+            or missing_probs
         )
         extra_fields = {
             "tgc": tgc,
@@ -722,6 +851,9 @@ class AppWorldAgentLoop(AgentLoopBase):
             "num_turns": num_turns,
             "completed": result.completed,
             "stop_reason": stop_reason,
+            # DataProto.concat requires identical keys across generation batches.
+            "sandbox_error": str(error) if error is not None else None,
+            "error": str(error) if error is not None else None,
             "truncated": not completed
             and (
                 hit_context_limit
@@ -742,10 +874,8 @@ class AppWorldAgentLoop(AgentLoopBase):
             "format_error_turns": format_error_turns,
             "traceback_turns": traceback_turns,
             "summary_tag_leaked": leaked,
-            "task_id": env.task_id,
-            "scenario_id": result.details.get("scenario_id")
-            or scenario_id
-            or env.task_id,
+            "task_id": task_id,
+            "scenario_id": result.details.get("scenario_id") or scenario_id or task_id,
             "avg_think_chars": think_chars / num_think_blocks
             if num_think_blocks
             else 0.0,
@@ -754,27 +884,19 @@ class AppWorldAgentLoop(AgentLoopBase):
             else 0.0,
             "num_think_blocks": num_think_blocks,
         }
-        if collect_trace:
+        if collect_trace or error is not None:
             trace_record = {
                 **extra_fields,
-                "experiment_name": getattr(env, "experiment_name", ""),
+                "experiment_name": getattr(env, "experiment_name", experiment_name),
                 "eval_failures": _extract_eval_failures(result.details),
                 "turns": trace_turns,
             }
-            if self.on_rollout is not None:
-                self.on_rollout(trace_record)
-            if (
-                self.rollout_log_path is not None
-                and self.rollout_log_mode != "off"
-                and (self.rollout_log_mode == "all" or tgc < 1.0)
-            ):
-                with _log_lock_for(self.rollout_log_path):
-                    append_jsonl(self.rollout_log_path, trace_record)
+            self._record_rollout(trace_record)
         return AgentLoopOutput(
             prompt_ids=prompt_ids,
             response_ids=response_ids,
             response_mask=response_mask,
-            response_logprobs=response_logprobs if response_ids else None,
+            response_logprobs=response_logprobs,
             reward_score=reward_score,
             metrics=metrics,
             num_turns=num_turns,

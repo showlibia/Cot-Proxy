@@ -1200,3 +1200,364 @@ async def test_agent_loop_forwards_rollout_top_k_for_sampling_but_not_greedy():
     loop.server_manager = explicit_server
     await loop.run({"temperature": 0.8, "top_k": 50}, task_id="t_topk")
     assert explicit_server.requests[0][2]["top_k"] == 50
+
+
+@pytest.mark.parametrize("logprobs", [False, True])
+@pytest.mark.parametrize(
+    "stage,exception,reason",
+    [
+        ("open", httpx.ReadTimeout("init"), "sandbox_timeout"),
+        ("task_completed", OSError("status"), "sandbox_error"),
+        ("step", httpx.RemoteProtocolError("reset"), "sandbox_error"),
+        ("step", TimeoutError("execute"), "sandbox_timeout"),
+        ("evaluate", ValueError("invalid JSON"), "sandbox_error"),
+        ("evaluate", httpx.ReadTimeout("eval"), "sandbox_timeout"),
+    ],
+)
+async def test_sandbox_faults_keep_verl_batch_contract(
+    stage, exception, reason, logprobs, tmp_path, caplog
+):
+    records = []
+    tokenizer = RecordingTokenizer()
+    tokenizer.eos_token_id = 42
+    path = tmp_path / "trace.jsonl"
+    answer = generated(turn("done", _COMPLETE))
+    server = RecordingServer(answer, answer)
+    closed = []
+
+    def fail(*args):
+        raise exception
+
+    class World(ObservedEnv):
+        def close(self):
+            closed.append(self.task_id)
+            super().close()
+            if self.task_id == "bad":
+                raise RuntimeError("teardown also broke")
+
+    def factory(**kwargs):
+        if kwargs["task_id"] == "bad" and stage == "open":
+            fail()
+        env = World(**kwargs)
+        if env.task_id == "bad":
+            setattr(env, stage, fail)
+        return env
+
+    loop = AppWorldAgentLoop(
+        tokenizer=tokenizer,
+        server_manager=server,
+        env_factory=factory,
+        rollout_log_path=path,
+        on_rollout=records.append,
+    )
+    params = {"logprobs": logprobs}
+    prompt = [{"role": "user", "content": "hello"}]
+    failed = await loop.run(params, task_id="bad", scenario_id="g", raw_prompt=prompt)
+    ok = await loop.run(params, task_id="good", raw_prompt=prompt)
+    assert failed.prompt_ids == ok.prompt_ids
+    assert failed.extra_fields.keys() == ok.extra_fields.keys()
+    assert failed.reward_score == failed.extra_fields["tgc"] == 0.0
+    assert failed.extra_fields["sandbox_error"] == str(exception)
+    assert failed.extra_fields["stop_reason"] == reason
+    assert failed.extra_fields["scenario_id"] == "g"
+    assert failed.extra_fields["action_tokens"] == 0
+    assert ok.reward_score == 1 and ok.extra_fields["sandbox_error"] is None
+    assert failed.response_mask == [0] * len(failed.response_ids)
+    if stage in ("open", "task_completed"):
+        assert failed.response_ids == [42] and failed.num_turns == 0
+        assert failed.response_logprobs == ([0.0] if logprobs else None)
+    else:
+        assert failed.response_ids == answer.token_ids and failed.num_turns == 1
+        assert records[0]["turns"][0]["code"] == _COMPLETE
+    assert closed == (["good"] if stage == "open" else ["bad", "good"])
+    assert reason in caplog.text
+    assert len(records) == 2 and list(read_jsonl(path)) == [records[0]]
+    # Exercise both possible first rows of v0.7.0 _postprocess.
+    for rows in ([failed, ok], [ok, failed]):
+        width = max(len(row.response_ids) for row in rows)
+        indices = torch.tensor([len(row.response_ids) - 1 for row in rows])
+        assert indices.min() >= 0
+        scores = torch.zeros(2, width)
+        scores[torch.arange(2), indices] = torch.tensor(
+            [row.reward_score for row in rows]
+        )
+        assert scores.sum() == 1
+        if rows[0].response_logprobs is not None:
+            padded = []
+            for row in rows:
+                assert len(row.response_logprobs) == len(row.response_ids)
+                padded.append(
+                    torch.tensor(
+                        row.response_logprobs + [0.0] * (width - len(row.response_ids))
+                    )
+                )
+            assert logprobs and torch.stack(padded).shape == (2, width)
+        else:
+            assert not logprobs and rows[1].response_logprobs is None
+
+
+@pytest.mark.parametrize("failures", [1, 3])
+async def test_remote_init_retry_bounded_and_lease_released(monkeypatch, failures):
+    attempts = []
+    backoffs = []
+    url = "http://localhost:9000"
+
+    async def sleep(delay):
+        backoffs.append(delay)
+
+    def factory(task_id, experiment_name, remote_environment_url, **kwargs):
+        attempts.append(remote_environment_url)
+        if len(attempts) <= failures:
+            raise httpx.ConnectError("restarting")
+        return ObservedEnv(task_id=task_id, experiment_name=experiment_name)
+
+    monkeypatch.setattr("cot_proxy.rl.appworld_agent_loop.create_appworld_env", factory)
+    monkeypatch.setattr(asyncio, "sleep", sleep)
+    answer = generated(turn("done", _COMPLETE))
+    loop = AppWorldAgentLoop(
+        tokenizer=RecordingTokenizer(),
+        server_manager=RecordingServer(answer, answer),
+        remote_environment_urls=[url],
+    )
+    output = await loop.run({"logprobs": False}, task_id="task")
+    assert backoffs == [0.25, 0.5][:failures]
+    assert attempts == [url] * min(failures + 1, 3)
+    if failures == 3:
+        assert output.prompt_ids and output.response_mask == [0]
+        assert output.extra_fields["sandbox_error"] == "restarting"
+    else:
+        assert output.reward_score == 1.0
+    assert (await asyncio.wait_for(loop.run({}, task_id="next"), 3)).reward_score == 1.0
+
+
+async def test_failed_port_does_not_drain_waiting_samples(monkeypatch):
+    seen = []
+
+    def factory(task_id, experiment_name, remote_environment_url, **kwargs):
+        seen.append(remote_environment_url)
+        if remote_environment_url.endswith("9000"):
+            raise httpx.ReadTimeout("stalled")
+        return ObservedEnv(task_id=task_id, experiment_name=experiment_name)
+
+    monkeypatch.setattr("cot_proxy.rl.appworld_agent_loop.create_appworld_env", factory)
+    answer = generated(turn("done", _COMPLETE))
+    loop = AppWorldAgentLoop(
+        tokenizer=RecordingTokenizer(),
+        server_manager=RecordingServer(answer, answer),
+        remote_environment_urls=["http://localhost:9000", "http://localhost:9001"],
+    )
+    for expected in [0, 1, 1]:
+        output = await loop.run({}, task_id="id")
+        assert output.reward_score == expected
+    assert [url[-1] for url in seen] == ["0", "1", "1"]
+
+
+async def test_teardown_only_failure_keeps_score_and_log_io_is_best_effort(
+    tmp_path, caplog
+):
+    class World(ObservedEnv):
+        def close(self):
+            raise httpx.ReadTimeout("wedged")
+
+    loop = AppWorldAgentLoop(
+        tokenizer=RecordingTokenizer(),
+        server_manager=RecordingServer(generated(turn("done", _COMPLETE))),
+        env_factory=World,
+        rollout_log_path=tmp_path,
+        rollout_log_mode="all",
+    )
+    output = await loop.run({}, task_id="ok")
+    assert (
+        output.reward_score == 1 and output.extra_fields["stop_reason"] == "completed"
+    )
+    assert "teardown failed" in caplog.text and "Could not append" in caplog.text
+
+
+@pytest.mark.parametrize("mode", ["overlong", "empty", "missing", "short", "bounded"])
+async def test_pad_safe_lengths_and_unusable_generation(mode):
+    answer = generated(turn("ok", _COMPLETE))
+    if mode == "empty":
+        answer = TokenGeneration([])
+    elif mode == "missing":
+        answer.log_probs = None
+    elif mode == "short":
+        answer.log_probs = [-0.5]
+    server = RecordingServer(answer)
+    loop = AppWorldAgentLoop(
+        tokenizer=RecordingTokenizer(), server_manager=server, use_mock=True
+    )
+    limit = 8 if mode == "overlong" else 128
+    width = max(len(answer.token_ids), 1)
+    loop.rollout_config = SimpleNamespace(
+        prompt_length=limit,
+        response_length=width,
+        max_model_len=256,
+        calculate_log_probs=True,
+    )
+    out = await loop.run(
+        {}, task_id="id", raw_prompt=[{"role": "user", "content": "hi"}]
+    )
+    assert 0 < len(out.prompt_ids) <= limit
+    assert (
+        0
+        < len(out.response_ids)
+        == len(out.response_mask)
+        == len(out.response_logprobs)
+        <= width
+    )
+    if mode == "bounded":
+        assert server.requests[0][2]["max_tokens"] == width
+        assert out.reward_score == 1.0
+    else:
+        assert not any(out.response_mask) and out.reward_score == 0.0
+        if mode == "overlong":
+            assert not server.requests and out.extra_fields["hit_context_limit"]
+        elif mode == "empty":
+            assert out.extra_fields["stop_reason"] == "empty_generation"
+        else:
+            assert out.extra_fields["stop_reason"] == "missing_logprobs"
+
+
+@pytest.mark.parametrize("count", [float("nan"), float("inf"), 1.5, True, -1])
+def test_bad_unclosed_counts_never_raise_or_discount(count):
+    assert (
+        compute_score(
+            "appworld",
+            "",
+            extra_info={"tgc": 1, "unclosed_think_turns": count},
+            unclosed_think_step_penalty=0.05,
+        )
+        == 1
+    )
+
+
+def test_stage2_frequency_overrides():
+    env = _clean_stage2_env(ALGORITHM="grpo", SAVE_FREQ="3", TEST_FREQ="-1")
+    output = subprocess.check_output(
+        [_bash(), "scripts/06_train_rl_verl_dapo.sh", "--print-overrides"],
+        env=env,
+        text=True,
+    )
+    assert "trainer.save_freq=3\n" in output and "trainer.test_freq=-1\n" in output
+
+
+async def test_native_appworld_timeout_stops_without_replaying_or_scoring():
+    message = "Execution failed. Traceback:\nExecution timed out after 60 seconds."
+    world = MockAppWorldEnv("id", "exp", script=[message], outcomes={"id": (1, 1)})
+    server = RecordingServer(generated(turn("try", "print(1)")))
+    loop = AppWorldAgentLoop(
+        tokenizer=RecordingTokenizer(),
+        server_manager=server,
+        env_factory=lambda **_: world,
+    )
+    output = await loop.run({"logprobs": True}, task_id="id")
+    assert output.extra_fields["stop_reason"] == "sandbox_timeout"
+    assert output.extra_fields["sandbox_error"] == message
+    assert not any(output.response_mask) and output.reward_score == 0
+    assert world.call_history == ["print(1)"] and world.closed
+
+
+async def test_cancelled_call_with_late_http_failure_remains_cancelled(monkeypatch):
+    started = asyncio.Event()
+    finish = threading.Event()
+    loop = asyncio.get_running_loop()
+
+    def factory(**kwargs):
+        loop.call_soon_threadsafe(started.set)
+        assert finish.wait(5)
+        raise httpx.ReadTimeout("late")
+
+    monkeypatch.setattr("cot_proxy.rl.appworld_agent_loop.create_appworld_env", factory)
+    agent = AppWorldAgentLoop(
+        tokenizer=RecordingTokenizer(),
+        server_manager=RecordingServer(),
+        remote_environment_urls=["http://localhost:9000"],
+    )
+    pending = asyncio.create_task(agent.run({}, task_id="first"))
+    await asyncio.wait_for(started.wait(), 5)
+    pending.cancel()
+    await asyncio.sleep(0)
+    finish.set()
+    with pytest.raises(asyncio.CancelledError):
+        await asyncio.wait_for(pending, 5)
+
+
+def test_dapo_overlay_preserves_mask_and_drops_entire_invalid_groups(
+    tmp_path, monkeypatch
+):
+    # Exercise the launcher's actual source patch against a tiny v0.7.0 recipe.
+    import importlib.util
+
+    recipe = tmp_path / "dapo"
+    recipe.mkdir()
+    source = (
+        "class Trainer:\n"
+        "    def filter_batch(batch, new_batch, kept_prompt_uids):\n"
+        '        batch.batch["response_mask"] = compute_response_mask(batch)\n'
+        "        num_prompt_in_batch = 0\n"
+        "        for epoch in range(1):\n"
+        "            for step in range(1):\n"
+        "                if new_batch:\n"
+        "                    if kept_prompt_uids:\n"
+        "                        num_prompt_in_batch += len(kept_prompt_uids)\n"
+        "        return kept_prompt_uids, num_prompt_in_batch\n"
+    )
+    trainer = recipe / "dapo_ray_trainer.py"
+    trainer.write_text(source, encoding="utf-8")
+    monkeypatch.setattr(
+        importlib.util,
+        "find_spec",
+        lambda _: SimpleNamespace(origin=str(recipe / "main_dapo.py")),
+    )
+    monkeypatch.setenv("PYTHONPATH", "src")
+    checked = []
+
+    def run(command, env):
+        overlay = Path(env["PYTHONPATH"].split(os.pathsep)[0])
+        namespace = {}
+        exec(
+            (overlay / "recipe/dapo/dapo_ray_trainer.py").read_text(encoding="utf-8"),
+            namespace,
+        )
+        batch = SimpleNamespace(batch={"response_mask": [1, 0]})
+        new = SimpleNamespace(
+            non_tensor_batch={
+                "uid": ["broken", "broken", "ok", "ok", "flat", "flat"],
+                "action_tokens": [8, 0, 1, 2, 1, 1],
+            }
+        )
+        assert namespace["Trainer"].filter_batch(batch, new, ["broken", "ok"]) == (
+            ["ok"],
+            1,
+        )
+        assert namespace["Trainer"].filter_batch(batch, new, ["broken"]) == ([], 0)
+        assert batch.batch["response_mask"] == [1, 0]
+        checked.append(True)
+        return 0
+
+    monkeypatch.setattr(subprocess, "call", run)
+    launcher = Path("scripts/06_train_rl_verl_dapo.sh").read_text(encoding="utf-8")
+    overlay = launcher.rsplit("<<'PY'\n", 1)[1].rsplit("\nPY", 1)[0]
+    with pytest.raises(SystemExit) as exit_info:
+        exec(overlay, {})
+    assert exit_info.value.code == 0 and checked
+    assert trainer.read_text(encoding="utf-8") == source
+
+
+@pytest.mark.parametrize(
+    "key,value",
+    [
+        ("APPWORLD_MAX_RSS_MB", "0"),
+        ("WATCHDOG_INTERVAL", "0.0"),
+        ("CLEANUP_GRACE_SECONDS", "-1"),
+    ],
+)
+def test_invalid_pool_config_fails_before_launch(key, value):
+    result = subprocess.run(
+        [_bash(), "scripts/06a_start_appworld_pool.sh", "1"],
+        env=dict(os.environ, APPWORLD_BIN="unused", **{key: value}),
+        text=True,
+        capture_output=True,
+        timeout=5,
+    )
+    assert result.returncode == 2 and not result.stdout and key in result.stderr

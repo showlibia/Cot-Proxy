@@ -207,5 +207,107 @@ def test_load_task_prompt_context_and_remote_env_metadata(
 
     mock_default = MockAppWorldEnv("m1", "exp")
     assert mock_default.task_metadata == {}
-    mock_custom = MockAppWorldEnv("m2", "exp", task_metadata={"date": "2023-01-01T00:00:00"})
+    mock_custom = MockAppWorldEnv(
+        "m2", "exp", task_metadata={"date": "2023-01-01T00:00:00"}
+    )
     assert mock_custom.task_metadata == {"date": "2023-01-01T00:00:00"}
+
+
+@pytest.mark.parametrize(
+    "options,execution,read",
+    [
+        ({}, 60, 90),
+        ({"timeout_seconds": 120}, 120, 150),
+        ({"timeout_seconds": None}, None, 90),
+        ({"request_timeout": 12.5}, 60, 12.5),
+    ],
+)
+@pytest.mark.parametrize("failure", ["status", "timeout", "builtin"])
+def test_sandbox_execution_read_and_teardown_timeouts(
+    options, execution, read, failure, caplog
+):
+    import json
+
+    calls = []
+
+    def handle(request):
+        calls.append(request.url.path)
+        timeout = request.extensions["timeout"]
+        if request.url.path == "/initialize":
+            payload = json.loads(request.content)
+            assert payload["timeout_seconds"] == execution
+            assert "request_timeout" not in payload
+            assert timeout["read"] == read and timeout["connect"] <= 5
+            return httpx.Response(200, json={"output": {"instruction": "task"}})
+        assert request.url.path == "/close" and timeout["read"] == 15
+        if failure == "timeout":
+            raise httpx.ReadTimeout("stuck")
+        if failure == "builtin":
+            raise TimeoutError("stuck")
+        return httpx.Response(503)
+
+    env = RemoteAppWorldEnv(
+        "id",
+        "exp",
+        remote_environment_url="http://localhost:9000",
+        transport=httpx.MockTransport(handle),
+        **options,
+    )
+    env.close()
+    env.close()
+    assert calls == ["/initialize", "/close"]
+    assert env.closed and env._client.is_closed and "/close failed" in caplog.text
+
+
+@pytest.mark.parametrize("timeout", [0, -1, float("inf"), float("nan")])
+def test_request_timeout_must_be_finite_positive(timeout):
+    with pytest.raises(ValueError, match="request_timeout"):
+        RemoteAppWorldEnv(
+            "id",
+            "exp",
+            remote_environment_url="http://localhost:9000",
+            request_timeout=timeout,
+        )
+
+
+def test_metadata_exception_releases_remote_and_local_world(monkeypatch, tmp_path):
+    import sys
+    from types import SimpleNamespace
+    from unittest.mock import Mock
+
+    from cot_proxy.env import appworld_env
+
+    calls = []
+
+    def handle(request):
+        calls.append(request.url.path)
+        return httpx.Response(200, json={"output": {}})
+
+    def bad_metadata(*args, **kwargs):
+        raise ValueError("broken metadata")
+
+    monkeypatch.setattr(appworld_env, "load_task_prompt_context", bad_metadata)
+    with pytest.raises(ValueError, match="broken metadata"):
+        RemoteAppWorldEnv(
+            "id",
+            "exp",
+            remote_environment_url="http://localhost:9000",
+            transport=httpx.MockTransport(handle),
+        )
+    assert calls == ["/initialize", "/close"]
+    sdk = Mock()
+    monkeypatch.setitem(sys.modules, "appworld", SimpleNamespace(AppWorld=sdk))
+    with monkeypatch.context() as patch:
+        patch.setattr(appworld_env, "_extract_task_object_context", bad_metadata)
+        with pytest.raises(ValueError, match="broken metadata"):
+            create_appworld_env("id", "exp", experiment_root=tmp_path)
+    sdk.return_value.close.assert_called_once()
+    assert sdk.call_args.kwargs["timeout_seconds"] == (
+        None if sys.platform == "win32" else 60
+    )
+    with create_appworld_env("id", "exp", experiment_root=tmp_path, timeout_seconds=17):
+        assert sdk.call_args.kwargs["timeout_seconds"] == 17
+    with create_appworld_env(
+        "id", "exp", experiment_root=tmp_path, timeout_seconds=None
+    ):
+        assert sdk.call_args.kwargs["timeout_seconds"] is None

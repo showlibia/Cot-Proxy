@@ -6,6 +6,8 @@
   max_observation_tokens: 3000  # content including the truncation marker
   # List of dedicated sandbox URLs, or supply APPWORLD_ENV_URLS (comma-separated)
   # or APPWORLD_ENV_URL. Leave unset for the serialized local SDK.
+  # The launcher uses one Ray agent worker to own all leases. The pool
+  # watchdog restarts failed workers on the same ports.
   remote_environment_urls: null
   experiment_prefix: rl_rollout
   experiment_root: outputs/appworld/rl

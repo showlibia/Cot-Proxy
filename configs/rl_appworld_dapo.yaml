@@ -20,6 +20,8 @@ seed: 42
 agent_loop_config_path: configs/agent_loop_appworld.yaml
 agent_loop_name: appworld
 checkpoint_root: checkpoints/rl
+save_freq: 10  # SAVE_FREQ, then trainer.save_freq=... on the command line
+test_freq: 10  # TEST_FREQ, then trainer.test_freq=... on the command line
 max_actor_ckpt_to_keep: 2  # keep latest N FSDP checkpoints (~35-48 GB each)
 rollout_log_root: outputs/rl  # veRL rollout_data_dir and validation_data_dir root
 logger: [console, swanlab]
