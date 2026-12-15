@@ -10,9 +10,9 @@ from .action_parser import format_clean_code_block
 APPWORLD_SYSTEM_PROMPT = """You are solving a task in AppWorld using Python and the available app APIs.
 Respond on each turn with exactly one fenced Python code block. Omit any surrounding prose.
 The environment executes your code, preserves Python variables across turns, and returns the output.
-Use print(...) to inspect results. Start with apis.api_docs.show_app_descriptions() to discover apps.
-Use apis.api_docs.show_api_descriptions(app_name=...) and apis.api_docs.show_api_doc(app_name=..., api_name=...) to learn the APIs you need.
-Many list/search APIs are paginated (e.g. page_index, page_limit); always iterate through all pages until empty so you do not miss items.
+Execution output per turn is capped (~3,000 tokens in evaluation); long outputs are truncated. Use print(...) concisely: never raw-print full lists/JSON or batch multiple large API docs in one turn. Print len(results) with compact fields/slices (e.g. [(x.get("id"), x.get("title") or x.get("name")) for x in results[:10]]) and filter in Python first.
+Start with apis.api_docs.show_app_descriptions(), then show_api_descriptions(app_name=...) and show_api_doc(app_name=..., api_name=...) as needed.
+Paginated APIs (e.g. page_index, page_limit): loop over all pages until empty.
 Use apis.supervisor.show_profile() and apis.supervisor.show_account_passwords() when user identity or credentials are needed.
 Use each observation to choose the next action.
 When you have finished the task, call apis.supervisor.complete_task(status="success") — if the task asks for a specific answer (e.g. a title, name, or number), pass ONLY the exact concise value (bare number or exact string, not a full sentence) via apis.supervisor.complete_task(answer=..., status="success")."""
@@ -525,6 +525,157 @@ def format_appworld_observation(
     if not use_loop_format:
         return observation
     return f"Output:\n```\n{observation}\n```"
+
+
+def unwrap_loop_observation(observation: str) -> tuple[str, bool]:
+    """Strip a single LOOP ``Output:`` fenced wrapper when present."""
+    match = re.fullmatch(
+        r"Output:\r?\n```\r?\n(.*?)\r?\n```\s*", observation, flags=re.DOTALL
+    )
+    if match:
+        return match.group(1), True
+    return observation, False
+
+
+def _encode_no_special(tokenizer: Any, text: str) -> list[int]:
+    try:
+        return list(tokenizer.encode(text, add_special_tokens=False))
+    except TypeError:
+        return list(tokenizer.encode(text))
+
+
+def _decode_tokens(tokenizer: Any, token_ids: Sequence[int]) -> str:
+    decode = getattr(tokenizer, "decode", None)
+    if decode is None:
+        raise TypeError("Tokenizer must implement decode() to truncate observations")
+    try:
+        return decode(list(token_ids), skip_special_tokens=False)
+    except TypeError:
+        return decode(list(token_ids))
+
+
+def _trim_boundary(text: str, *, min_ratio: float = 0.5) -> str:
+    """Trim to the last newline or space when it retains at least min_ratio of text."""
+    if not text:
+        return text
+    min_keep = int(len(text) * min_ratio)
+    cut = text.rfind("\n", min_keep)
+    if cut <= 0:
+        cut = text.rfind(" ", min_keep)
+    return text[:cut] if cut > 0 else text
+
+
+def truncate_observation_text(
+    observation: str,
+    max_chars: int,
+    *,
+    marker: str = OBSERVATION_TRUNCATION_MESSAGE,
+) -> tuple[str, bool]:
+    """Truncate raw execution output to at most max_chars characters."""
+    if isinstance(max_chars, bool) or not isinstance(max_chars, int) or max_chars < 1:
+        raise ValueError("max_chars must be a positive integer")
+    if len(observation) <= max_chars:
+        return observation, False
+    chosen_marker: str | None = None
+    for candidate in (marker, "\n[output truncated]", "…"):
+        if candidate and len(candidate) <= max_chars:
+            chosen_marker = candidate
+            break
+    assert chosen_marker is not None
+    keep = max_chars - len(chosen_marker)
+    if keep <= 0:
+        return chosen_marker, True
+    kept_text = _trim_boundary(observation[:keep])
+    return kept_text + chosen_marker, True
+
+
+def truncate_observation_by_tokens(
+    observation: str,
+    tokenizer: Any,
+    max_tokens: int,
+    *,
+    use_loop_format: bool = False,
+    marker: str = OBSERVATION_TRUNCATION_MESSAGE,
+) -> tuple[str, bool]:
+    """Truncate raw observation so its rendered form fits within max_tokens tokens."""
+    if (
+        isinstance(max_tokens, bool)
+        or not isinstance(max_tokens, int)
+        or max_tokens < 1
+    ):
+        raise ValueError("max_tokens must be a positive integer")
+    rendered = format_appworld_observation(observation, use_loop_format=use_loop_format)
+    if len(_encode_no_special(tokenizer, rendered)) <= max_tokens:
+        return observation, False
+
+    chosen_marker: str | None = None
+    for candidate in (marker, "\n[output truncated]", "…"):
+        if not candidate:
+            continue
+        if (
+            len(
+                _encode_no_special(
+                    tokenizer,
+                    format_appworld_observation(
+                        candidate, use_loop_format=use_loop_format
+                    ),
+                )
+            )
+            <= max_tokens
+        ):
+            chosen_marker = candidate
+            break
+        stripped = candidate.lstrip("\n")
+        if (
+            stripped != candidate
+            and len(
+                _encode_no_special(
+                    tokenizer,
+                    format_appworld_observation(
+                        stripped, use_loop_format=use_loop_format
+                    ),
+                )
+            )
+            <= max_tokens
+        ):
+            chosen_marker = stripped
+            break
+    if chosen_marker is None:
+        raise ValueError("max_tokens must fit a truncation marker")
+
+    raw_ids = _encode_no_special(tokenizer, observation)
+    marker_rendered_len = len(
+        _encode_no_special(
+            tokenizer,
+            format_appworld_observation(chosen_marker, use_loop_format=use_loop_format),
+        )
+    )
+    budget = max(0, max_tokens - marker_rendered_len)
+    if budget > 0:
+        approx_prefix = _decode_tokens(tokenizer, raw_ids[: min(budget, len(raw_ids))])
+        kept_text = _trim_boundary(approx_prefix)
+        candidate_raw = kept_text + chosen_marker
+        candidate_rendered = format_appworld_observation(
+            candidate_raw, use_loop_format=use_loop_format
+        )
+        if len(_encode_no_special(tokenizer, candidate_rendered)) <= max_tokens:
+            return candidate_raw, True
+
+        lo, hi = 0, min(budget, len(raw_ids))
+        best_prefix = ""
+        while lo <= hi:
+            mid = (lo + hi) // 2
+            trial_prefix = _decode_tokens(tokenizer, raw_ids[:mid])
+            trial_rendered = format_appworld_observation(
+                trial_prefix + chosen_marker, use_loop_format=use_loop_format
+            )
+            if len(_encode_no_special(tokenizer, trial_rendered)) <= max_tokens:
+                best_prefix = trial_prefix
+                lo = mid + 1
+            else:
+                hi = mid - 1
+        return best_prefix + chosen_marker, True
+    return chosen_marker, True
 
 
 def build_initial_messages(

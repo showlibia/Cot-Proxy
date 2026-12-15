@@ -5,6 +5,8 @@ max_turns: 50
 # Run each live AppWorld in its own worker process.
 concurrency: 4
 filter_tgc_only: true
+max_observation_chars: 10000
+max_truncated_turns: 0
 carry_encrypted_reasoning: true
 seed: 42
 experiment_root: outputs/appworld/collection

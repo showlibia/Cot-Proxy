@@ -159,6 +159,22 @@ def detect_tool_loop(turns: Sequence[Mapping[str, Any]]) -> dict[str, Any]:
     }
 
 
+def get_observation_truncated_turns(record: Mapping[str, Any]) -> int:
+    """Resolve observation truncation count across RL rollouts and teacher records."""
+    top_level = record.get("observation_truncated_turns")
+    if top_level is not None:
+        return int(top_level)
+    metadata = record.get("metadata")
+    if isinstance(metadata, Mapping):
+        nested = metadata.get("observation_truncated_turns")
+        if nested is not None:
+            return int(nested)
+    turns = record.get("turns") or ()
+    return sum(
+        1 for t in turns if isinstance(t, Mapping) and bool(t.get("observation_truncated"))
+    )
+
+
 def classify_bad_case(record: Mapping[str, Any]) -> list[str]:
     """Return ordered, actionable failure tags for one failed rollout record."""
     if float(record.get("tgc", 0.0)) >= 1.0:
@@ -180,7 +196,7 @@ def classify_bad_case(record: Mapping[str, Any]) -> list[str]:
         record.get("stop_reason") == "max_turns"
     ):
         tags.append("budget_max_turns")
-    if int(record.get("observation_truncated_turns", 0)) > 0:
+    if get_observation_truncated_turns(record) > 0:
         tags.append("observation_overflow")
     turns = record.get("turns") or ()
     if turns:
@@ -326,11 +342,7 @@ def compute_metric_dashboard(records: Sequence[Mapping[str, Any]]) -> dict[str, 
             ),
             "observation_overflow_rate": (
                 round(
-                    sum(
-                        1
-                        for r in records
-                        if int(r.get("observation_truncated_turns", 0)) > 0
-                    )
+                    sum(1 for r in records if get_observation_truncated_turns(r) > 0)
                     / total,
                     4,
                 )

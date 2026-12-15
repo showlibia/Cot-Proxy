@@ -16,7 +16,7 @@ from uuid import uuid4
 from cot_proxy import __version__
 from cot_proxy.schemas import TrajectoryRecord
 
-from .bad_case_analysis import classify_bad_case
+from .bad_case_analysis import classify_bad_case, get_observation_truncated_turns
 
 
 def _write(path: Path, data: dict) -> None:
@@ -187,6 +187,7 @@ def _trajectory(
         eval_failures=row.get("eval_failures") or [],
         stop_reason=row.get("stop_reason"),
         summary_tag_leaked=row.get("summary_tag_leaked"),
+        observation_truncated_turns=get_observation_truncated_turns(row),
     )
     if model_path:
         extra["model_path"] = model_path

@@ -23,6 +23,7 @@ from ..env.prompts import (
     OBSERVATION_TRUNCATION_MESSAGE,
     build_initial_messages,
     format_appworld_observation,
+    truncate_observation_by_tokens,
 )
 from ..schemas import append_jsonl
 from .reward import compute_score
@@ -321,67 +322,17 @@ class AppWorldAgentLoop(AgentLoopBase):
             separator = f"{_TURN_END}\n"
         prefix = f"{separator}<|im_start|>user\n"
         suffix = f"{_TURN_END}\n{_ASSISTANT_HEADER}{think_prefill}"
-        formatted = format_appworld_observation(
-            observation, use_loop_format=self.include_fewshot
+        truncated_obs, truncated = truncate_observation_by_tokens(
+            observation,
+            self.tokenizer,
+            self.max_observation_tokens,
+            use_loop_format=self.include_fewshot,
+            marker=OBSERVATION_TRUNCATION_MESSAGE,
         )
-        content = self._encode(formatted)
-        if len(content) <= self.max_observation_tokens:
-            return self._encode(prefix + formatted + suffix), False
-
-        wrapper_tokens = (
-            len(self._encode("Output:\n```\n")) + len(self._encode("\n```"))
-            if self.include_fewshot
-            else 0
+        body = format_appworld_observation(
+            truncated_obs, use_loop_format=self.include_fewshot
         )
-        available = self.max_observation_tokens - wrapper_tokens
-        marker_text: str | None = None
-        marker_ids: list[int] = []
-        for candidate in (OBSERVATION_TRUNCATION_MESSAGE, "\n[output truncated]", "…"):
-            encoded = self._encode(candidate)
-            if len(encoded) <= available:
-                marker_text = candidate
-                marker_ids = encoded
-                break
-        if marker_text is None:
-            raise ValueError("max_observation_tokens must fit a truncation marker")
-
-        keep = available - len(marker_ids)
-        raw_tokens = self._encode(observation)
-        if keep <= 0:
-            kept_text = ""
-        else:
-            approx_text = self.tokenizer.decode(
-                raw_tokens[:keep], skip_special_tokens=False
-            )
-            cutoff = min(len(approx_text), len(observation))
-            split_idx = observation.rfind("\n", 0, cutoff)
-            if split_idx == -1:
-                split_idx = observation.rfind(" ", 0, cutoff)
-            kept_text = observation[:split_idx] if split_idx > 0 else approx_text
-
-        truncated_body = format_appworld_observation(
-            kept_text + marker_text, use_loop_format=self.include_fewshot
-        )
-        if len(self._encode(truncated_body)) > self.max_observation_tokens:
-            lo, hi = 0, min(keep, len(raw_tokens))
-            best_text = ""
-            while lo <= hi:
-                mid = (lo + hi) // 2
-                candidate = self.tokenizer.decode(
-                    raw_tokens[:mid], skip_special_tokens=False
-                )
-                cand_body = format_appworld_observation(
-                    candidate + marker_text, use_loop_format=self.include_fewshot
-                )
-                if len(self._encode(cand_body)) <= self.max_observation_tokens:
-                    best_text = candidate
-                    lo = mid + 1
-                else:
-                    hi = mid - 1
-            truncated_body = format_appworld_observation(
-                best_text + marker_text, use_loop_format=self.include_fewshot
-            )
-        return self._encode(prefix + truncated_body + suffix), True
+        return self._encode(prefix + body + suffix), truncated
 
     @staticmethod
     def _think_stats(
@@ -887,6 +838,7 @@ class AppWorldAgentLoop(AgentLoopBase):
         if collect_trace or error is not None:
             trace_record = {
                 **extra_fields,
+                "task_instruction": getattr(env, "task_instruction", ""),
                 "experiment_name": getattr(env, "experiment_name", experiment_name),
                 "eval_failures": _extract_eval_failures(result.details),
                 "turns": trace_turns,

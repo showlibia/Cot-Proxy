@@ -23,6 +23,7 @@ class TurnRecord(BaseModel):
     encrypted_reasoning: str | None = None
     response_id: str | None = None
     env_output: str = ""
+    observation_truncated: bool = False
     done: bool = False
     usage: dict[str, Any] = Field(default_factory=dict)
 

@@ -1,0 +1,40 @@
+# Stage 2b Low-LR Re-SFT on RL Step 65 using clean Luna v2 + closed RL65 RFT anchor + closed OOD Replay.
+# Override `model` at launch with the local HF path of RL Step 65 (e.g. merged global_step_65).
+model: Qwen/Qwen3-8B
+format_mode: cot_proxy
+epochs: 2
+epoch_anchor: teacher
+max_length: 32768
+lora_rank: 16
+lora_alpha: 32
+lora_target_modules: all-linear
+lora_dropout: 0.0
+replay_ratio: 0.20
+teacher_per_step: 16
+replay_per_step: 4
+kl_chunk_size: 512
+kl_loss_weight: 1.0
+learning_rate: 0.00001
+lr_scheduler_type: cosine
+warmup_steps: 2
+max_grad_norm: 1.0
+seed: 42
+raw_teacher_jsonl_path: datasets/offline/sft_84tasks_v2_luna.jsonl.gz
+raw_replay_jsonl_path: data/replay/train.jsonl
+teacher_jsonl_path: data/formatted/resft_luna_v2/teacher.jsonl
+replay_jsonl_path: data/formatted/resft_luna_v2/replay.jsonl
+checkpoint_root: checkpoints/resft_luna_v2
+save_adapter_every_epoch: true
+logger: [console, jsonl, swanlab]
+project_name: cot-proxy-appworld
+experiment_name: resft-luna-v2-on-rl65
+
+micro_batch_size_per_gpu: 1
+enable_gradient_checkpointing: true
+use_remove_padding: true
+fsdp:
+  strategy: fsdp2
+  model_dtype: bf16
+  fsdp_size: -1
+  param_offload: false
+  optimizer_offload: false

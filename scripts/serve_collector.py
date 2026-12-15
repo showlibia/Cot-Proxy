@@ -24,7 +24,11 @@ from cot_proxy.env.appworld_env import (
     load_task_ids,
 )
 from cot_proxy.schemas import read_jsonl
-from cot_proxy.teacher.collector import AppWorldTeacherCollector, CollectorConfig
+from cot_proxy.teacher.collector import (
+    AppWorldTeacherCollector,
+    CollectorConfig,
+    resolve_attempts_journal_path,
+)
 from cot_proxy.teacher.responses_client import ResponsesAPIClient, ResponsesClientConfig
 
 load_dotenv()
@@ -96,8 +100,19 @@ class CollectRequest(RelayProbeRequest):
     limit_tasks: int | None = Field(default=None, ge=1)
     rollouts_per_task: int = Field(default=3, ge=1)
     max_turns: int = Field(default=50, ge=1)
+    max_observation_chars: int | None = Field(
+        default=10000,
+        ge=1,
+        description="Max characters per environment observation (null disables truncation)",
+    )
+    max_truncated_turns: int | None = Field(
+        default=0,
+        ge=0,
+        description="Max truncated turns allowed in exported trajectories (null disables filtering)",
+    )
     keep_all: bool = Field(
-        default=False, description="If true, export failed attempts too"
+        default=False,
+        description="If true, export all scored attempts (disables TGC and truncation filtering)",
     )
     output_jsonl_path: str | None = Field(
         default=None,
@@ -242,7 +257,7 @@ def start_collect(req: CollectRequest) -> dict[str, Any]:
         if req.output_jsonl_path
         else DEFAULT_DATA_DIR / f"appworld_{req.split}.jsonl"
     )
-    journal_path = output_path.with_name(f"{output_path.stem}_attempts.jsonl")
+    journal_path = resolve_attempts_journal_path(output_path)
     output_path.parent.mkdir(parents=True, exist_ok=True)
 
     with state.lock:
@@ -295,6 +310,8 @@ def start_collect(req: CollectRequest) -> dict[str, Any]:
                 task_limit=req.limit_tasks,
                 rollouts_per_task=req.rollouts_per_task,
                 max_turns=req.max_turns,
+                max_observation_chars=req.max_observation_chars,
+                max_truncated_turns=None if req.keep_all else req.max_truncated_turns,
                 concurrency=len(healthy_urls),
                 filter_tgc_only=not req.keep_all,
                 carry_encrypted_reasoning=req.carry_encrypted_reasoning,

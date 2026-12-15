@@ -7,6 +7,8 @@ from .formatting import (
     audit_formatted_samples,
     format_replay_sample,
     format_trajectory,
+    is_closed_replay_record,
+    student_rollout_to_trajectory,
 )
 from .ood_replay import (
     OODReplayConfig,
@@ -43,6 +45,8 @@ __all__ = [
     "filter_trajectories_by_task_ids",
     "format_replay_sample",
     "format_trajectory",
+    "is_closed_replay_record",
     "load_scenario_metadata",
     "mine_hard_sft_tasks",
+    "student_rollout_to_trajectory",
 ]

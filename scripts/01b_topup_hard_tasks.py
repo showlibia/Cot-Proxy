@@ -15,6 +15,7 @@ from cot_proxy.env.appworld_env import (
     RemoteAppWorldEnv,
     load_task_ids,
 )
+from cot_proxy.teacher.collector import resolve_attempts_journal_path
 from cot_proxy.teacher.responses_client import ResponsesAPIClient, ResponsesClientConfig
 from cot_proxy.teacher.topup import TopUpConfig, run_hard_task_topup
 
@@ -85,6 +86,18 @@ def main() -> None:
     parser.add_argument("--max-extra-attempts", type=int, default=6)
     parser.add_argument("--max-turns", type=int, default=50)
     parser.add_argument(
+        "--max-observation-chars",
+        type=int,
+        default=10000,
+        help="Max characters per environment observation during collection (0 disables truncation).",
+    )
+    parser.add_argument(
+        "--max-truncated-turns",
+        type=int,
+        default=0,
+        help="Max truncated turns allowed for a qualifying success (negative disables filtering).",
+    )
+    parser.add_argument(
         "--reasoning-effort",
         default="high",
         help="Higher reasoning effort for hard-task top-up (default: high).",
@@ -105,9 +118,18 @@ def main() -> None:
     logging.basicConfig(level=logging.INFO)
     load_dotenv()
 
+    if args.max_observation_chars < 0:
+        parser.error("--max-observation-chars must be >= 0 (use 0 to disable).")
+    max_observation_chars = (
+        None if args.max_observation_chars == 0 else args.max_observation_chars
+    )
+    max_truncated_turns = (
+        None if args.max_truncated_turns < 0 else args.max_truncated_turns
+    )
+
     data_dir = Path(os.getenv("COT_PROXY_DATA_DIR", r"E:\Cot-Proxy-data\teacher"))
     output = args.output or (data_dir / f"appworld_{args.split}.jsonl")
-    journal = args.journal or output.with_name(f"{output.stem}_attempts.jsonl")
+    journal = args.journal or resolve_attempts_journal_path(output)
 
     allowed: tuple[str, ...] | None = None
     if args.only_splits_json:
@@ -195,6 +217,8 @@ def main() -> None:
         d3_target_successes=args.d3_target_successes,
         max_extra_attempts=args.max_extra_attempts,
         max_turns=args.max_turns,
+        max_observation_chars=max_observation_chars,
+        max_truncated_turns=max_truncated_turns,
         concurrency=concurrency,
         carry_encrypted_reasoning=carry,
         use_mock=args.use_mock,

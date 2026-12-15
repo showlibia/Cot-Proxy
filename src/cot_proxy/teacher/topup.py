@@ -13,10 +13,44 @@ from typing import Any
 
 from ..env.appworld_env import BaseAppWorldEnv
 from ..schemas import TrajectoryRecord, read_jsonl, write_jsonl
-from .collector import AppWorldTeacherCollector, CollectorConfig
+from .collector import (
+    DEFAULT_MAX_OBSERVATION_CHARS,
+    DEFAULT_MAX_OBSERVATION_TOKENS,
+    DEFAULT_MAX_TRUNCATED_TURNS,
+    AppWorldTeacherCollector,
+    CollectorConfig,
+    _validate_int,
+    count_truncated_turns,
+)
 from .responses_client import ResponsesAPIClient
 
 _logger = logging.getLogger(__name__)
+
+
+def _qualifies_as_success(
+    record: TrajectoryRecord,
+    *,
+    max_truncated_turns: int | None = DEFAULT_MAX_TRUNCATED_TURNS,
+    max_observation_chars: int | None = DEFAULT_MAX_OBSERVATION_CHARS,
+    tokenizer: Any | None = None,
+    max_observation_tokens: int | None = DEFAULT_MAX_OBSERVATION_TOKENS,
+    use_loop_format: bool = False,
+) -> bool:
+    if record.tgc != 1.0:
+        return False
+    if (
+        max_truncated_turns is not None
+        and count_truncated_turns(
+            record,
+            max_observation_chars=max_observation_chars,
+            tokenizer=tokenizer,
+            max_observation_tokens=max_observation_tokens,
+            use_loop_format=use_loop_format,
+        )
+        > max_truncated_turns
+    ):
+        return False
+    return True
 
 
 @dataclass(frozen=True)
@@ -29,16 +63,40 @@ class TopUpConfig:
     max_extra_attempts: int = 6
     max_turns: int = 50
     concurrency: int = 1
+    max_observation_chars: int | None = DEFAULT_MAX_OBSERVATION_CHARS
+    max_observation_tokens: int | None = DEFAULT_MAX_OBSERVATION_TOKENS
+    max_truncated_turns: int | None = DEFAULT_MAX_TRUNCATED_TURNS
     carry_encrypted_reasoning: bool = True
     use_mock: bool = False
     remote_environment_url: str | None = None
     allowed_task_ids: tuple[str, ...] | None = None
 
     def __post_init__(self) -> None:
-        if min(self.target_successes, self.d3_target_successes, self.concurrency) < 1:
-            raise ValueError("targets and concurrency must be positive")
-        if self.max_extra_attempts < 0:
-            raise ValueError("max_extra_attempts must be nonnegative")
+        _validate_int(self.target_successes, name="target_successes", min_value=1)
+        _validate_int(
+            self.d3_target_successes, name="d3_target_successes", min_value=1
+        )
+        _validate_int(self.concurrency, name="concurrency", min_value=1)
+        _validate_int(self.max_turns, name="max_turns", min_value=1)
+        _validate_int(self.max_extra_attempts, name="max_extra_attempts", min_value=0)
+        _validate_int(
+            self.max_observation_chars,
+            name="max_observation_chars",
+            min_value=1,
+            allow_none=True,
+        )
+        _validate_int(
+            self.max_observation_tokens,
+            name="max_observation_tokens",
+            min_value=1,
+            allow_none=True,
+        )
+        _validate_int(
+            self.max_truncated_turns,
+            name="max_truncated_turns",
+            min_value=0,
+            allow_none=True,
+        )
 
 
 @dataclass(frozen=True)
@@ -98,8 +156,13 @@ def plan_topup_tasks(
     target_successes: int = 3,
     d3_target_successes: int = 4,
     max_extra_attempts: int = 6,
+    max_truncated_turns: int | None = DEFAULT_MAX_TRUNCATED_TURNS,
+    max_observation_chars: int | None = DEFAULT_MAX_OBSERVATION_CHARS,
+    tokenizer: Any | None = None,
+    max_observation_tokens: int | None = DEFAULT_MAX_OBSERVATION_TOKENS,
+    use_loop_format: bool = False,
 ) -> list[TaskTopUpPlan]:
-    """Identify tasks below their target TGC=1 count and compute next rollout indices."""
+    """Identify tasks below their target qualifying TGC=1 count and compute next rollout indices."""
     by_task: dict[str, list[TrajectoryRecord]] = defaultdict(list)
     for rec in attempts.values():
         by_task[rec.task_id].append(rec)
@@ -109,7 +172,18 @@ def plan_topup_tasks(
         recs = by_task.get(tid, [])
         diff = int(difficulties.get(tid, 1))
         target = d3_target_successes if diff >= 3 else target_successes
-        successes = sum(1 for r in recs if r.tgc == 1.0)
+        successes = sum(
+            1
+            for r in recs
+            if _qualifies_as_success(
+                r,
+                max_truncated_turns=max_truncated_turns,
+                max_observation_chars=max_observation_chars,
+                tokenizer=tokenizer,
+                max_observation_tokens=max_observation_tokens,
+                use_loop_format=use_loop_format,
+            )
+        )
         if successes >= target:
             continue
         max_idx = max((r.rollout_idx for r in recs), default=-1)
@@ -137,6 +211,7 @@ def run_hard_task_topup(
     difficulties: Mapping[str, int] | None = None,
     env_factory: Callable[[str, str], BaseAppWorldEnv] | None = None,
     appworld_root: str | Path | None = None,
+    observation_tokenizer: Any | None = None,
 ) -> dict[str, Any]:
     """Resample under-represented tasks until target_successes or max_extra_attempts."""
     output = Path(config.output_jsonl_path)
@@ -144,11 +219,49 @@ def run_hard_task_topup(
     if output.resolve() == journal.resolve():
         raise ValueError("output and journal JSONL paths must be distinct")
 
+    # Validate collector configuration before mutating any checkpoint files.
+    collector_cfg = CollectorConfig(
+        split=config.split,
+        rollouts_per_task=1,
+        max_turns=config.max_turns,
+        concurrency=config.concurrency,
+        filter_tgc_only=True,
+        max_observation_chars=config.max_observation_chars,
+        max_observation_tokens=config.max_observation_tokens,
+        max_truncated_turns=config.max_truncated_turns,
+        carry_encrypted_reasoning=config.carry_encrypted_reasoning,
+        use_mock=config.use_mock,
+        remote_environment_url=config.remote_environment_url,
+        output_jsonl_path=output,
+        resume_jsonl_path=journal,
+    )
+    collector = AppWorldTeacherCollector(
+        collector_cfg,
+        client,
+        env_factory=env_factory,
+        observation_tokenizer=observation_tokenizer,
+    )
+
     attempts = _load_records_by_key(journal)
     exported = _load_records_by_key(output)
     if exported.keys() - attempts.keys():
         attempts = {**exported, **attempts}
         write_jsonl(journal, attempts.values())
+    selected = {
+        k: r
+        for k, r in attempts.items()
+        if _qualifies_as_success(
+            r,
+            max_truncated_turns=config.max_truncated_turns,
+            max_observation_chars=config.max_observation_chars,
+            tokenizer=observation_tokenizer,
+            max_observation_tokens=config.max_observation_tokens,
+            use_loop_format=collector_cfg.include_fewshot,
+        )
+    }
+    if selected != exported or not output.exists():
+        write_jsonl(output, selected.values())
+    exported = selected
 
     filtered_ids = (
         [t for t in task_ids if t in set(config.allowed_task_ids)]
@@ -167,23 +280,11 @@ def run_hard_task_topup(
         target_successes=config.target_successes,
         d3_target_successes=config.d3_target_successes,
         max_extra_attempts=config.max_extra_attempts,
-    )
-
-    collector = AppWorldTeacherCollector(
-        CollectorConfig(
-            split=config.split,
-            rollouts_per_task=1,
-            max_turns=config.max_turns,
-            concurrency=config.concurrency,
-            filter_tgc_only=True,
-            carry_encrypted_reasoning=config.carry_encrypted_reasoning,
-            use_mock=config.use_mock,
-            remote_environment_url=config.remote_environment_url,
-            output_jsonl_path=output,
-            resume_jsonl_path=journal,
-        ),
-        client,
-        env_factory=env_factory,
+        max_truncated_turns=config.max_truncated_turns,
+        max_observation_chars=config.max_observation_chars,
+        tokenizer=observation_tokenizer,
+        max_observation_tokens=config.max_observation_tokens,
+        use_loop_format=collector_cfg.include_fewshot,
     )
 
     write_lock = Lock()
@@ -193,6 +294,7 @@ def run_hard_task_topup(
         "extra_attempts": 0,
         "new_successes": 0,
         "extra_failures": 0,
+        "observation_truncated_turns": 0,
         "tasks_reached_target": 0,
         "tasks_exhausted_budget": 0,
         "still_zero_success_tasks": [],
@@ -208,13 +310,27 @@ def run_hard_task_topup(
             used += 1
             with write_lock:
                 stats["extra_attempts"] += 1
+                stats["observation_truncated_turns"] += count_truncated_turns(
+                    rec,
+                    max_observation_chars=config.max_observation_chars,
+                    tokenizer=observation_tokenizer,
+                    max_observation_tokens=config.max_observation_tokens,
+                    use_loop_format=collector_cfg.include_fewshot,
+                )
                 if rec.error is not None:
                     stats["extra_failures"] += 1
                     continue
                 key = (rec.task_id, rec.rollout_idx)
                 attempts[key] = rec
                 write_jsonl(journal, attempts.values())
-                if rec.tgc == 1.0:
+                if _qualifies_as_success(
+                    rec,
+                    max_truncated_turns=config.max_truncated_turns,
+                    max_observation_chars=config.max_observation_chars,
+                    tokenizer=observation_tokenizer,
+                    max_observation_tokens=config.max_observation_tokens,
+                    use_loop_format=collector_cfg.include_fewshot,
+                ):
                     exported[key] = rec
                     write_jsonl(output, exported.values())
                     successes += 1
@@ -243,9 +359,20 @@ def run_hard_task_topup(
             for fut in as_completed(futures):
                 fut.result()
 
-    # Ensure output contains all TGC=1 records from attempts.
-    final_selected = {k: r for k, r in attempts.items() if r.tgc == 1.0}
-    if final_selected.keys() != exported.keys():
+    # Ensure output contains all qualifying TGC=1 records from attempts.
+    final_selected = {
+        k: r
+        for k, r in attempts.items()
+        if _qualifies_as_success(
+            r,
+            max_truncated_turns=config.max_truncated_turns,
+            max_observation_chars=config.max_observation_chars,
+            tokenizer=observation_tokenizer,
+            max_observation_tokens=config.max_observation_tokens,
+            use_loop_format=collector_cfg.include_fewshot,
+        )
+    }
+    if final_selected != exported:
         write_jsonl(output, final_selected.values())
     stats["total_kept_on_disk"] = len(final_selected)
     stats["total_attempts_on_disk"] = len(attempts)

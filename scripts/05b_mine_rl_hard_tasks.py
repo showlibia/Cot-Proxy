@@ -162,6 +162,9 @@ async def _run_multi_rollout_probe(
                             extra.get("summary_tag_leaked", False)
                         ),
                         "avg_think_tokens": float(extra.get("avg_think_tokens", 0.0)),
+                        "task_instruction": str(trace.get("task_instruction", ""))
+                        if trace
+                        else "",
                         "eval_failures": trace.get("eval_failures", [])
                         if trace
                         else [],

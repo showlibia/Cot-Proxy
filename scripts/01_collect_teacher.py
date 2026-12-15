@@ -59,7 +59,19 @@ def main() -> None:
         "--output", type=Path, help="Override export and use a sibling attempt journal."
     )
     parser.add_argument(
-        "--keep-all", action="store_true", help="Export all scored attempts."
+        "--keep-all",
+        action="store_true",
+        help="Export all scored attempts (disables TGC and truncation filtering).",
+    )
+    parser.add_argument(
+        "--max-observation-chars",
+        type=int,
+        help="Max characters per environment observation during collection (0 disables truncation).",
+    )
+    parser.add_argument(
+        "--max-truncated-turns",
+        type=int,
+        help="Max truncated turns allowed in exported trajectories (negative disables filtering).",
     )
     parser.add_argument("--no-carry-encrypted-reasoning", action="store_true")
     parser.add_argument(
@@ -131,8 +143,19 @@ def main() -> None:
         use_mock=args.use_mock,
         remote_environment_url=None if args.use_mock else remote_env_url,
     )
+    if args.max_observation_chars is not None:
+        if args.max_observation_chars < 0:
+            parser.error("--max-observation-chars must be >= 0 (use 0 to disable).")
+        config["max_observation_chars"] = (
+            None if args.max_observation_chars == 0 else args.max_observation_chars
+        )
+    if args.max_truncated_turns is not None:
+        config["max_truncated_turns"] = (
+            None if args.max_truncated_turns < 0 else args.max_truncated_turns
+        )
     if args.keep_all:
         config["filter_tgc_only"] = False
+        config["max_truncated_turns"] = None
 
     if args.use_mock:
         base_url, api_key, model = "https://mock.invalid/v1", "", "mock-teacher"

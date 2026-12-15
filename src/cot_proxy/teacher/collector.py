@@ -7,16 +7,95 @@ from contextlib import nullcontext
 from dataclasses import dataclass
 from pathlib import Path
 from threading import Event, Lock
+from typing import Any
 from uuid import uuid4
 
 from ..env.action_parser import extract_python_action, format_clean_code_block
 from ..env.appworld_env import BaseAppWorldEnv, create_appworld_env, load_task_ids
-from ..env.prompts import build_initial_messages
+from ..env.prompts import (
+    OBSERVATION_TRUNCATION_MESSAGE,
+    build_initial_messages,
+    format_appworld_observation,
+    truncate_observation_by_tokens,
+    truncate_observation_text,
+    unwrap_loop_observation,
+)
 from ..schemas import TrajectoryRecord, TurnRecord, read_jsonl, write_jsonl
 from .responses_client import ResponsesAPIClient
 
 _logger = logging.getLogger(__name__)
 _local_rollout_lock = Lock()
+
+DEFAULT_MAX_OBSERVATION_CHARS = 10000
+DEFAULT_MAX_OBSERVATION_TOKENS = 3000
+DEFAULT_MAX_TRUNCATED_TURNS = 0
+
+
+def _validate_int(
+    value: Any, *, name: str, min_value: int, allow_none: bool = False
+) -> None:
+    if value is None:
+        if allow_none:
+            return
+        raise ValueError(f"{name} must be an integer >= {min_value}")
+    if isinstance(value, bool) or not isinstance(value, int) or value < min_value:
+        raise ValueError(f"{name} must be an integer >= {min_value}")
+
+
+def resolve_attempts_journal_path(output_path: str | Path) -> Path:
+    """Resolve sibling attempt journal path, preserving existing legacy .attempts files."""
+    output = Path(output_path)
+    default_journal = output.with_name(f"{output.stem}_attempts.jsonl")
+    legacy_journal = output.with_name(f"{output.stem}.attempts.jsonl")
+    if legacy_journal.exists() and not default_journal.exists():
+        return legacy_journal
+    return default_journal
+
+
+def count_truncated_turns(
+    record: TrajectoryRecord,
+    *,
+    max_observation_chars: int | None = None,
+    tokenizer: Any | None = None,
+    max_observation_tokens: int | None = None,
+    use_loop_format: bool = False,
+) -> int:
+    """Count model-visible observations that were truncated or exceeded limits.
+
+    Only inter-turn observations consumed by a subsequent turn are counted so
+    turn-0 task instructions and unused terminal outputs never trigger false
+    overflow rejections.
+    """
+    marker_suffix = OBSERVATION_TRUNCATION_MESSAGE.strip()
+    count = 0
+    turns = record.turns
+    for idx, turn in enumerate(turns):
+        if idx + 1 >= len(turns):
+            continue
+        if turn.observation_truncated:
+            count += 1
+            continue
+        next_obs = turns[idx + 1].observation
+        raw_obs = next_obs if next_obs else turn.env_output
+        if not raw_obs:
+            continue
+        inner, was_wrapped = unwrap_loop_observation(raw_obs)
+        if inner.rstrip().endswith(marker_suffix):
+            count += 1
+            continue
+        if max_observation_chars is not None and len(inner) > max_observation_chars:
+            count += 1
+            continue
+        if tokenizer is not None and max_observation_tokens is not None:
+            _, exceeded = truncate_observation_by_tokens(
+                inner,
+                tokenizer,
+                max_observation_tokens,
+                use_loop_format=use_loop_format or was_wrapped,
+            )
+            if exceeded:
+                count += 1
+    return count
 
 
 @dataclass(frozen=True)
@@ -27,6 +106,9 @@ class CollectorConfig:
     max_turns: int = 50
     concurrency: int = 1
     filter_tgc_only: bool = True
+    max_observation_chars: int | None = DEFAULT_MAX_OBSERVATION_CHARS
+    max_observation_tokens: int | None = DEFAULT_MAX_OBSERVATION_TOKENS
+    max_truncated_turns: int | None = DEFAULT_MAX_TRUNCATED_TURNS
     carry_encrypted_reasoning: bool = True
     include_fewshot: bool = False
     use_mock: bool = False
@@ -37,12 +119,30 @@ class CollectorConfig:
     seed: int = 42
 
     def __post_init__(self) -> None:
-        if min(self.rollouts_per_task, self.max_turns, self.concurrency) < 1:
-            raise ValueError(
-                "rollouts_per_task, max_turns, and concurrency must be positive"
-            )
-        if self.task_limit is not None and self.task_limit < 0:
-            raise ValueError("task_limit must be nonnegative")
+        _validate_int(self.rollouts_per_task, name="rollouts_per_task", min_value=1)
+        _validate_int(self.max_turns, name="max_turns", min_value=1)
+        _validate_int(self.concurrency, name="concurrency", min_value=1)
+        _validate_int(
+            self.task_limit, name="task_limit", min_value=0, allow_none=True
+        )
+        _validate_int(
+            self.max_observation_chars,
+            name="max_observation_chars",
+            min_value=1,
+            allow_none=True,
+        )
+        _validate_int(
+            self.max_observation_tokens,
+            name="max_observation_tokens",
+            min_value=1,
+            allow_none=True,
+        )
+        _validate_int(
+            self.max_truncated_turns,
+            name="max_truncated_turns",
+            min_value=0,
+            allow_none=True,
+        )
 
 
 class AppWorldTeacherCollector:
@@ -54,11 +154,13 @@ class AppWorldTeacherCollector:
         client: ResponsesAPIClient,
         *,
         env_factory: Callable[[str, str], BaseAppWorldEnv] | None = None,
+        observation_tokenizer: Any | None = None,
     ) -> None:
         self.config = config
         self.client = client
         self._local_sdk = env_factory is None and not config.use_mock
         self._env_factory = env_factory or self._create_env
+        self._observation_tokenizer = observation_tokenizer
 
     def _create_env(self, task_id: str, experiment_name: str) -> BaseAppWorldEnv:
         options = (
@@ -89,8 +191,13 @@ class AppWorldTeacherCollector:
         try:
             with world_lock, self._env_factory(task_id, experiment) as env:
                 observation = record.task_instruction = env.task_instruction
+                env_metadata = env.task_metadata
                 initial = build_initial_messages(
-                    observation, include_fewshot=self.config.include_fewshot
+                    observation,
+                    include_fewshot=self.config.include_fewshot,
+                    supervisor=env_metadata.get("supervisor"),
+                    date=env_metadata.get("date"),
+                    app_descriptions=env_metadata.get("app_descriptions"),
                 )
                 record.system_prompt = initial[0]["content"]
                 record.metadata["initial_messages"] = initial
@@ -130,8 +237,26 @@ class AppWorldTeacherCollector:
                         turn.env_output, turn.done = env.step(action.code)
                     else:
                         turn.env_output = "No Python action found. Return one fenced Python code block."
-                    if turn.done:
+                    if turn.done or idx + 1 >= self.config.max_turns:
                         break
+                    truncated = False
+                    if self.config.max_observation_chars is not None:
+                        turn.env_output, char_truncated = truncate_observation_text(
+                            turn.env_output, self.config.max_observation_chars
+                        )
+                        truncated = truncated or char_truncated
+                    if (
+                        self._observation_tokenizer is not None
+                        and self.config.max_observation_tokens is not None
+                    ):
+                        turn.env_output, tok_truncated = truncate_observation_by_tokens(
+                            turn.env_output,
+                            self._observation_tokenizer,
+                            self.config.max_observation_tokens,
+                            use_loop_format=self.config.include_fewshot,
+                        )
+                        truncated = truncated or tok_truncated
+                    turn.observation_truncated = truncated
                     # Replay original message items to preserve their association with reasoning IDs.
                     outputs = [
                         item
@@ -148,7 +273,14 @@ class AppWorldTeacherCollector:
                         ]
                     observation = turn.env_output
                     history.extend(outputs)
-                    history.append({"role": "user", "content": observation})
+                    history.append(
+                        {
+                            "role": "user",
+                            "content": format_appworld_observation(
+                                observation, use_loop_format=self.config.include_fewshot
+                            ),
+                        }
+                    )
                 score = env.evaluate()
                 record.tgc = score.tgc
                 record.sgc = score.sgc
@@ -161,10 +293,29 @@ class AppWorldTeacherCollector:
                 "Teacher rollout %s failed: %s", record.trajectory_id, record.error
             )
         record.num_turns = len(record.turns)
+        record.metadata["observation_truncated_turns"] = self._count_truncated_turns(
+            record
+        )
         return record
 
+    def _count_truncated_turns(self, record: TrajectoryRecord) -> int:
+        return count_truncated_turns(
+            record,
+            max_observation_chars=self.config.max_observation_chars,
+            tokenizer=self._observation_tokenizer,
+            max_observation_tokens=self.config.max_observation_tokens,
+            use_loop_format=self.config.include_fewshot,
+        )
+
     def _selected(self, record: TrajectoryRecord) -> bool:
-        return not self.config.filter_tgc_only or record.tgc == 1.0
+        if self.config.filter_tgc_only and record.tgc != 1.0:
+            return False
+        if (
+            self.config.max_truncated_turns is not None
+            and self._count_truncated_turns(record) > self.config.max_truncated_turns
+        ):
+            return False
+        return True
 
     def collect(
         self,
@@ -177,7 +328,7 @@ class AppWorldTeacherCollector:
         journal = (
             Path(self.config.resume_jsonl_path)
             if self.config.resume_jsonl_path is not None
-            else output.with_name(f"{output.stem}.attempts.jsonl")
+            else resolve_attempts_journal_path(output)
         )
         if journal.resolve() == output.resolve():
             raise ValueError("resume and training JSONL paths must be distinct")
@@ -191,9 +342,9 @@ class AppWorldTeacherCollector:
         selected = {
             key: record for key, record in attempts.items() if self._selected(record)
         }
-        if selected.keys() != exported.keys() or not output.exists():
-            exported = selected
-            write_jsonl(output, exported.values())
+        if selected != exported or not output.exists():
+            write_jsonl(output, selected.values())
+        exported = selected
 
         ids = (
             list(dict.fromkeys(task_ids))
@@ -214,6 +365,7 @@ class AppWorldTeacherCollector:
             "failed": 0,
             "missing_summary_turns": 0,
             "chatter_stripped_turns": 0,
+            "observation_truncated_turns": 0,
         }
 
         def checkpoint(records: Iterable[TrajectoryRecord]) -> None:
@@ -224,6 +376,9 @@ class AppWorldTeacherCollector:
                 )
                 stats["chatter_stripped_turns"] += sum(
                     t.had_chatter_stripped for t in record.turns
+                )
+                stats["observation_truncated_turns"] += self._count_truncated_turns(
+                    record
                 )
                 if record.error is not None:
                     stats["failed"] += 1

@@ -4,6 +4,7 @@ import argparse
 import inspect
 import json
 import logging
+import os
 from pathlib import Path
 from typing import Any
 
@@ -15,6 +16,8 @@ from cot_proxy.data import (
     build_rl_dataset,
     format_replay_sample,
     format_trajectory,
+    is_closed_replay_record,
+    student_rollout_to_trajectory,
 )
 from cot_proxy.data.formatting import (
     EMPTY_THINK_PREFILL,
@@ -31,6 +34,7 @@ from cot_proxy.schemas import (
     read_jsonl,
     write_jsonl,
 )
+from cot_proxy.teacher.collector import count_truncated_turns
 
 _MODES = ("cot_proxy", "action_only", "summary_as_cot")
 
@@ -107,6 +111,37 @@ def main() -> None:
         default=3000,
         help="Maximum tokens retained per observation turn (<=0 disables clipping).",
     )
+    parser.add_argument(
+        "--max-truncated-turns",
+        type=int,
+        default=0,
+        help="Drop teacher trajectories with more than N student-tokenizer observation overflows (default: 0; negative disables).",
+    )
+    parser.add_argument(
+        "--self-rollouts-jsonl",
+        type=Path,
+        default=None,
+        help="Optional RL/student rollouts JSONL(.gz) to mine clean native-think RFT anchor trajectories.",
+    )
+    parser.add_argument(
+        "--self-rollouts-split-json",
+        type=Path,
+        default=None,
+        help="Optional split manifest restricting self-rollouts to a single allowed split (prevents test leakage).",
+    )
+    parser.add_argument("--self-rollouts-split-key", default="sft")
+    parser.add_argument(
+        "--max-self-rollouts",
+        type=int,
+        default=None,
+        help="Optional cap on formatted self-rollout RFT anchor trajectories added to teacher.jsonl.",
+    )
+    parser.add_argument(
+        "--filter-closed-replay",
+        action=argparse.BooleanOptionalAction,
+        default=True,
+        help="Drop OOD Replay samples missing a closed </think> block (default: true).",
+    )
     args = parser.parse_args()
     logging.basicConfig(level=logging.INFO)
     load_dotenv()
@@ -159,10 +194,31 @@ def main() -> None:
     max_obs_tokens = (
         args.max_observation_tokens if args.max_observation_tokens > 0 else None
     )
+    max_truncated_turns = (
+        None
+        if args.max_truncated_turns is None or args.max_truncated_turns < 0
+        else args.max_truncated_turns
+    )
     teacher = []
     chatter_turns = chatter_chars = empty_think_blocks = 0
+    overflow_trajectories = overflow_turns = dropped_overflow_trajectories = 0
     for item in read_jsonl(raw_teacher):
         record = TrajectoryRecord.model_validate(item)
+        record_overflow_turns = count_truncated_turns(
+            record,
+            tokenizer=tokenizer,
+            max_observation_tokens=max_obs_tokens,
+            use_loop_format=args.use_loop_prompt,
+        )
+        if record_overflow_turns > 0:
+            overflow_trajectories += 1
+            overflow_turns += record_overflow_turns
+        if (
+            max_truncated_turns is not None
+            and record_overflow_turns > max_truncated_turns
+        ):
+            dropped_overflow_trajectories += 1
+            continue
         initial_messages = _resolve_teacher_initial_messages(
             record,
             use_loop_prompt=args.use_loop_prompt,
@@ -202,10 +258,84 @@ def main() -> None:
                 else sample.num_turns_kept
             )
 
-    replay = [
-        format_replay_sample(ReplayRecord.model_validate(item), tokenizer, max_length)
-        for item in read_jsonl(raw_replay)
-    ]
+    self_rollout_candidates = self_rollout_kept = 0
+    if args.self_rollouts_jsonl is not None:
+        allowed_self_ids: set[str] | None = None
+        if args.self_rollouts_split_json is not None:
+            manifest = json.loads(
+                args.self_rollouts_split_json.read_text(encoding="utf-8")
+            )
+            allowed_self_ids = {
+                str(tid) for tid in manifest["splits"][args.self_rollouts_split_key]
+            }
+        appworld_root = os.getenv("APPWORLD_ROOT")
+        for row in read_jsonl(args.self_rollouts_jsonl):
+            self_rollout_candidates += 1
+            if (
+                args.max_self_rollouts is not None
+                and self_rollout_kept >= args.max_self_rollouts
+            ):
+                break
+            instruction = str(row.get("task_instruction") or "").strip()
+            if not instruction and appworld_root and row.get("task_id"):
+                specs_file = (
+                    Path(appworld_root)
+                    / "data"
+                    / "tasks"
+                    / str(row["task_id"])
+                    / "specs.json"
+                )
+                if specs_file.is_file():
+                    try:
+                        instruction = str(
+                            json.loads(specs_file.read_text(encoding="utf-8")).get(
+                                "instruction", ""
+                            )
+                        ).strip()
+                    except (OSError, json.JSONDecodeError):
+                        instruction = ""
+            record = student_rollout_to_trajectory(
+                row,
+                task_instruction=instruction or None,
+                allowed_task_ids=allowed_self_ids,
+            )
+            if record is None:
+                continue
+            rft_overflow = count_truncated_turns(
+                record,
+                tokenizer=tokenizer,
+                max_observation_tokens=max_obs_tokens,
+                use_loop_format=args.use_loop_prompt,
+            )
+            if max_truncated_turns is not None and rft_overflow > max_truncated_turns:
+                continue
+            initial_messages = _resolve_teacher_initial_messages(
+                record,
+                use_loop_prompt=args.use_loop_prompt,
+                use_mock_env=args.use_mock_env,
+            )
+            sample = format_trajectory(
+                record,
+                tokenizer,
+                max_length,
+                mode="native_think",
+                initial_messages=initial_messages,
+                use_loop_prompt=args.use_loop_prompt,
+                max_observation_tokens=max_obs_tokens,
+            )
+            if not sample.input_ids or sample.num_turns_kept < sample.num_turns_total:
+                continue
+            teacher.append(sample)
+            self_rollout_kept += 1
+
+    replay = []
+    dropped_unclosed_replay = 0
+    for item in read_jsonl(raw_replay):
+        replay_record = ReplayRecord.model_validate(item)
+        if args.filter_closed_replay and not is_closed_replay_record(replay_record):
+            dropped_unclosed_replay += 1
+            continue
+        replay.append(format_replay_sample(replay_record, tokenizer, max_length))
     # Audit before dropping so fully truncated records are counted.
     audit = audit_formatted_samples(teacher + replay)
     kept_teacher = [sample for sample in teacher if sample.input_ids]
@@ -220,7 +350,11 @@ def main() -> None:
 
     task_ids = load_task_ids(args.rl_split, use_mock=args.use_mock_env)
     rl_rows = build_rl_dataset(
-        task_ids, rl_output, split=args.rl_split, use_mock=args.use_mock_env
+        task_ids,
+        rl_output,
+        split=args.rl_split,
+        include_fewshot=args.use_loop_prompt,
+        use_mock=args.use_mock_env,
     )
     write_jsonl(teacher_output, kept_teacher)
     write_jsonl(replay_output, kept_replay)
@@ -239,6 +373,12 @@ def main() -> None:
         num_empty_think_tokens=expected_think_tokens,
         num_chatter_stripped_turns=chatter_turns,
         num_chatter_stripped_chars=chatter_chars,
+        num_observation_overflow_trajectories=overflow_trajectories,
+        num_observation_overflow_turns=overflow_turns,
+        num_dropped_overflow_trajectories=dropped_overflow_trajectories,
+        num_self_rollout_candidates=self_rollout_candidates,
+        num_self_rollout_kept=self_rollout_kept,
+        num_dropped_unclosed_replay=dropped_unclosed_replay,
         num_dropped_teacher_samples=dropped_teacher,
         num_dropped_replay_samples=dropped_replay,
         num_exported_teacher_samples=len(kept_teacher),

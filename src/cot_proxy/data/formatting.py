@@ -9,9 +9,9 @@ from typing import Any, Literal, Protocol
 from ..env import prompts as _prompts_module
 from ..env.action_parser import format_clean_code_block
 from ..env.prompts import APPWORLD_SYSTEM_PROMPT, build_initial_messages
-from ..schemas import FormattedSample, ReplayRecord, TrajectoryRecord
+from ..schemas import FormattedSample, ReplayRecord, TrajectoryRecord, TurnRecord
 
-FormatMode = Literal["cot_proxy", "action_only", "summary_as_cot"]
+FormatMode = Literal["cot_proxy", "action_only", "summary_as_cot", "native_think"]
 _IGNORE = -100
 _END = "<|im_end|>"
 _ASSISTANT = "<|im_start|>assistant\n"
@@ -74,8 +74,15 @@ def _message(role: str, content: str) -> str:
 def _assistant(
     tokens: _Tokens, code: str, summary: str | None, mode: FormatMode
 ) -> None:
-    tokens.add(_ASSISTANT)
     action = format_clean_code_block(code)
+    if mode == "native_think":
+        # Match Qwen3 enable_thinking=True generation prompt: mask `<think>\n` opener
+        # and supervise the full thinking body, closing `</think>`, and Python block.
+        tokens.add(f"{_ASSISTANT}<think>\n")
+        body = f"{summary}\n</think>\n\n{action}{_END}" if summary else f"\n</think>\n\n{action}{_END}"
+        tokens.add(body, supervise=True)
+        return
+    tokens.add(_ASSISTANT)
     if mode == "summary_as_cot" and summary:
         tokens.add(f"<think>\n{summary}\n</think>\n{action}{_END}", supervise=True)
         return
@@ -100,11 +107,27 @@ def _truncate_observation(
     observation: str,
     tokenizer: TokenizerProtocol,
     max_observation_tokens: int | None,
+    *,
+    use_loop_format: bool = False,
 ) -> str:
     if max_observation_tokens is None or not observation:
         return observation
-    if max_observation_tokens < 1:
+    if (
+        isinstance(max_observation_tokens, bool)
+        or not isinstance(max_observation_tokens, int)
+        or max_observation_tokens < 1
+    ):
         raise ValueError("max_observation_tokens must be positive when set")
+    truncator = getattr(_prompts_module, "truncate_observation_by_tokens", None)
+    if callable(truncator):
+        truncated, _ = truncator(
+            observation,
+            tokenizer,
+            max_observation_tokens,
+            use_loop_format=use_loop_format,
+            marker=_OBS_TRUNCATION_SUFFIX,
+        )
+        return truncated
     ids = tokenizer.encode(observation, add_special_tokens=False)
     if len(ids) <= max_observation_tokens:
         return observation
@@ -113,9 +136,10 @@ def _truncate_observation(
     if budget == 0:
         return _OBS_TRUNCATION_SUFFIX.lstrip("\n")
     prefix = _decode_token_ids(tokenizer, ids[:budget])
-    cut = prefix.rfind("\n")
-    if cut == -1:
-        cut = prefix.rfind(" ")
+    min_keep = len(prefix) // 2
+    cut = prefix.rfind("\n", min_keep)
+    if cut <= 0:
+        cut = prefix.rfind(" ", min_keep)
     if cut > 0:
         prefix = prefix[:cut]
     return prefix + _OBS_TRUNCATION_SUFFIX
@@ -146,10 +170,16 @@ def _format_observation(
     wrap_loop: bool,
 ) -> str:
     inner, was_wrapped = _unwrap_loop_observation(observation)
-    truncated = _truncate_observation(inner, tokenizer, max_observation_tokens)
+    should_wrap_loop = observation_wrapper is None and (wrap_loop or was_wrapped)
+    truncated = _truncate_observation(
+        inner,
+        tokenizer,
+        max_observation_tokens,
+        use_loop_format=should_wrap_loop,
+    )
     if observation_wrapper is not None:
         return observation_wrapper(truncated)
-    if wrap_loop or was_wrapped:
+    if should_wrap_loop:
         return _wrap_loop_observation(truncated)
     return truncated
 
@@ -271,7 +301,7 @@ def format_trajectory(
     with ``-100`` and subsequent observations are clipped and wrapped to match
     the LOOP harness.
     """
-    if mode not in ("cot_proxy", "action_only", "summary_as_cot"):
+    if mode not in ("cot_proxy", "action_only", "summary_as_cot", "native_think"):
         raise ValueError(f"Unknown format mode: {mode!r}")
     if max_length < 1 or (max_turns_override is not None and max_turns_override < 0):
         raise ValueError(
@@ -354,6 +384,120 @@ def split_thinking_prefill(prompt: str) -> tuple[str, str]:
     """Separate a native thinking opener from the preceding chat prompt."""
     match = re.search(r"<think>[\r\n]*\Z", prompt)
     return (prompt[: match.start()], match[0]) if match else (prompt, "")
+
+
+def is_closed_replay_record(record: ReplayRecord) -> bool:
+    """Return True iff a replay response has a closed `</think>` tag and non-empty answer."""
+    response = record.response or ""
+    close_idx = response.find("</think>")
+    if close_idx == -1:
+        return False
+    open_idx = response.rfind("<think>")
+    if open_idx != -1 and open_idx > close_idx:
+        return False
+    after_close = response[close_idx + len("</think>") :].replace(_END, "").strip()
+    return bool(after_close)
+
+
+def student_rollout_to_trajectory(
+    row: Mapping[str, Any],
+    *,
+    task_instruction: str | None = None,
+    allowed_task_ids: set[str] | None = None,
+) -> TrajectoryRecord | None:
+    """Convert a clean, zero-overflow, fully closed student rollout to TrajectoryRecord.
+
+    Returns None when the rollout fails any strict RFT anchor gate:
+    - TGC == 1.0 and no runtime error
+    - zero unclosed `<think>` turns, zero format errors, zero summary leaks
+    - zero inter-turn observation truncations
+    - non-empty `think` and `code` on every turn
+    """
+    task_id = str(row.get("task_id") or "").strip()
+    if not task_id:
+        return None
+    if allowed_task_ids is not None and task_id not in allowed_task_ids:
+        return None
+    if row.get("error"):
+        return None
+    if float(row.get("tgc", 0.0)) < 1.0:
+        return None
+    if int(row.get("unclosed_think_turns", 0)) > 0:
+        return None
+    if int(row.get("format_error_turns", 0)) > 0:
+        return None
+    if int(row.get("observation_truncated_turns", 0)) > 0:
+        return None
+    if bool(row.get("summary_tag_leaked", False)):
+        return None
+
+    raw_turns = row.get("turns") or []
+    if not raw_turns:
+        return None
+    resolved_instruction = str(
+        task_instruction or row.get("task_instruction") or ""
+    ).strip()
+    if not resolved_instruction:
+        return None
+
+    turns: list[TurnRecord] = []
+    num_turns = len(raw_turns)
+    for idx, raw_turn in enumerate(raw_turns):
+        if not isinstance(raw_turn, Mapping):
+            return None
+        if bool(raw_turn.get("unclosed_think", False)) or bool(
+            raw_turn.get("format_error", False)
+        ):
+            return None
+        if idx + 1 < num_turns and bool(raw_turn.get("observation_truncated", False)):
+            return None
+        think_text = str(raw_turn.get("think") or "").strip()
+        code_text = str(raw_turn.get("code") or "").strip()
+        if not think_text or not code_text:
+            return None
+        if "<summary>" in think_text or "</summary>" in think_text:
+            return None
+        # In AppWorldAgentLoop traces, turn[i]["observation"] is the env output of turn[i]["code"].
+        prev_obs = (
+            resolved_instruction
+            if idx == 0
+            else str(raw_turns[idx - 1].get("observation") or "")
+        )
+        env_out = str(raw_turn.get("observation") or "")
+        turns.append(
+            TurnRecord(
+                turn_idx=idx,
+                observation=prev_obs,
+                raw_response=f"<think>\n{think_text}\n</think>\n\n{format_clean_code_block(code_text)}",
+                code=code_text,
+                reasoning_summary=think_text,
+                summary_missing=False,
+                env_output=env_out,
+                observation_truncated=False,
+                done=(idx == num_turns - 1) and bool(row.get("completed", True)),
+            )
+        )
+
+    rollout_idx = int(row.get("rollout_idx", 0))
+    return TrajectoryRecord(
+        trajectory_id=f"rft:{task_id}:{rollout_idx}",
+        task_id=task_id,
+        rollout_idx=rollout_idx,
+        split=str(row.get("split") or "sft_self_rft"),
+        teacher_model="self_rft",
+        system_prompt=APPWORLD_SYSTEM_PROMPT,
+        task_instruction=resolved_instruction,
+        turns=turns,
+        tgc=float(row.get("tgc", 1.0)),
+        sgc=float(row.get("sgc", 1.0)),
+        completed=bool(row.get("completed", True)),
+        num_turns=len(turns),
+        metadata={
+            "source": "self_rft",
+            "scenario_id": row.get("scenario_id") or task_id.rsplit("_", 1)[0],
+            "observation_truncated_turns": 0,
+        },
+    )
 
 
 def format_replay_sample(
