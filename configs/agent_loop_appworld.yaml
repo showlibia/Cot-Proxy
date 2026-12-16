@@ -11,6 +11,9 @@
   remote_environment_urls: null
   experiment_prefix: rl_rollout
   experiment_root: outputs/appworld/rl
-  # Capped per-unclosed-turn discount on passing rollouts (tgc == 1 -> 1 - min(0.05*U, 0.20); tgc == 0 -> 0)
-  unclosed_think_step_penalty: 0.05
-  unclosed_think_max_penalty: 0.20
+  # Capped per-unclosed-turn discount on passing rollouts (tgc == 1 -> 1 - min(0.025*U, 0.05); tgc == 0 -> 0)
+  unclosed_think_step_penalty: 0.025
+  unclosed_think_max_penalty: 0.05
+  # Capped per-overflow-turn multiplicative discount on passing rollouts (tgc == 1 -> *(1 - min(0.05*O, 0.25)); tgc == 0 -> 0)
+  obs_overflow_step_penalty: 0.05
+  obs_overflow_max_penalty: 0.25

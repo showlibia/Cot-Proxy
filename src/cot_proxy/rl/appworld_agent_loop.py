@@ -192,6 +192,8 @@ class AppWorldAgentLoop(AgentLoopBase):
         on_rollout: Callable[[dict[str, Any]], None] | None = None,
         unclosed_think_step_penalty: float = 0.0,
         unclosed_think_max_penalty: float = 0.20,
+        obs_overflow_step_penalty: float = 0.0,
+        obs_overflow_max_penalty: float = 0.25,
         **verl_kwargs: Any,
     ) -> None:
         if (
@@ -212,6 +214,10 @@ class AppWorldAgentLoop(AgentLoopBase):
             raise ValueError("unclosed_think_step_penalty must lie in [0.0, 1.0]")
         if not (0.0 <= unclosed_think_max_penalty < 1.0):
             raise ValueError("unclosed_think_max_penalty must lie in [0.0, 1.0)")
+        if not (0.0 <= obs_overflow_step_penalty <= 1.0):
+            raise ValueError("obs_overflow_step_penalty must lie in [0.0, 1.0]")
+        if not (0.0 <= obs_overflow_max_penalty < 1.0):
+            raise ValueError("obs_overflow_max_penalty must lie in [0.0, 1.0)")
         if tokenizer is None or server_manager is None:
             raise ValueError("AppWorld rollouts require a tokenizer and server manager")
         self.apply_chat_template_kwargs: dict[str, Any] = {}
@@ -235,6 +241,8 @@ class AppWorldAgentLoop(AgentLoopBase):
         self.wall_clock_limit_seconds = wall_clock_limit_seconds
         self.unclosed_think_step_penalty = float(unclosed_think_step_penalty)
         self.unclosed_think_max_penalty = float(unclosed_think_max_penalty)
+        self.obs_overflow_step_penalty = float(obs_overflow_step_penalty)
+        self.obs_overflow_max_penalty = float(obs_overflow_max_penalty)
         self.experiment_prefix = experiment_prefix
         self.enable_thinking = (
             self.apply_chat_template_kwargs.get("enable_thinking", True)
@@ -760,9 +768,12 @@ class AppWorldAgentLoop(AgentLoopBase):
             extra_info={
                 "tgc": result.tgc,
                 "unclosed_think_turns": unclosed_think_turns,
+                "observation_truncated_turns": observation_truncated_turns,
             },
             unclosed_think_step_penalty=self.unclosed_think_step_penalty,
             unclosed_think_max_penalty=self.unclosed_think_max_penalty,
+            obs_overflow_step_penalty=self.obs_overflow_step_penalty,
+            obs_overflow_max_penalty=self.obs_overflow_max_penalty,
         )
         wall_clock_seconds = perf_counter() - rollout_start
         if error is not None:

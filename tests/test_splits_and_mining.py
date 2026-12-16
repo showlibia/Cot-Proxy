@@ -238,3 +238,85 @@ def test_probe_script_mock_drops_all_100_percent_and_writes_manifest(
     assert manifest["num_selected_tasks"] == 0
     assert sorted(manifest["dropped_saturated_task_ids"]) == ["r_1", "s_1", "s_2"]
     assert not parquet_path.exists()
+
+
+def test_obs_overflow_reward_penalty_and_saturated_anchor_mining() -> None:
+    import pytest
+
+    from cot_proxy.rl.reward import compute_score
+
+    # TGC == 0 must stay strictly 0.0 regardless of overflow or unclosed counts.
+    assert (
+        compute_score(
+            "appworld",
+            "",
+            extra_info={"tgc": 0.0, "observation_truncated_turns": 3},
+            obs_overflow_step_penalty=0.05,
+            obs_overflow_max_penalty=0.25,
+        )
+        == 0.0
+    )
+    # Clean passing rollout gets full 1.0.
+    assert (
+        compute_score(
+            "appworld",
+            "",
+            extra_info={"tgc": 1.0, "observation_truncated_turns": 0},
+            obs_overflow_step_penalty=0.05,
+            obs_overflow_max_penalty=0.25,
+        )
+        == 1.0
+    )
+    # Overflow discount scales at 0.05/turn and caps at 0.25 -> 0.75 floor.
+    assert compute_score(
+        "appworld",
+        "",
+        extra_info={"tgc": 1.0, "observation_truncated_turns": 2},
+        obs_overflow_step_penalty=0.05,
+        obs_overflow_max_penalty=0.25,
+    ) == pytest.approx(0.90)
+    assert compute_score(
+        "appworld",
+        "",
+        extra_info={"tgc": 1.0, "observation_truncated_turns": 8},
+        obs_overflow_step_penalty=0.05,
+        obs_overflow_max_penalty=0.25,
+    ) == pytest.approx(0.75)
+    # Combined multiplicative discount with unclosed_think (worst case 0.80 * 0.75 = 0.60).
+    assert compute_score(
+        "appworld",
+        "",
+        extra_info={
+            "tgc": 1.0,
+            "unclosed_think_turns": 6,
+            "observation_truncated_turns": 6,
+        },
+        unclosed_think_step_penalty=0.05,
+        unclosed_think_max_penalty=0.20,
+        obs_overflow_step_penalty=0.05,
+        obs_overflow_max_penalty=0.25,
+    ) == pytest.approx(0.60)
+
+    # Probe filtering with keep_saturated_with_overflow=True and keep_saturated_fraction=0.25.
+    rows = []
+    for idx in range(4):
+        for r in range(4):
+            rows.append(
+                {
+                    "task_id": f"easy{idx}_1",
+                    "rollout_idx": r,
+                    "tgc": 1.0,
+                    "observation_truncated_turns": 1 if idx == 0 else 0,
+                }
+            )
+    filtered = filter_rl_tasks_by_probe(
+        rows,
+        keep_saturated_fraction=0.25,
+        keep_saturated_with_overflow=True,
+        seed=42,
+    )
+    assert filtered["num_saturated_overflow_kept"] == 1
+    assert filtered["num_saturated_anchor_kept"] == 1
+    assert filtered["num_dropped_saturated"] == 2
+    assert "easy0_1" in filtered["selected_task_ids"]
+    assert filtered["num_selected_tasks"] == 2

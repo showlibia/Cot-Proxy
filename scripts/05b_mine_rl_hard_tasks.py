@@ -346,6 +346,17 @@ def build_parser() -> argparse.ArgumentParser:
         help="Optional comma-separated task IDs to exclude explicitly.",
     )
     parser.add_argument(
+        "--keep-saturated-fraction",
+        type=float,
+        default=0.0,
+        help="Fraction of saturated (100%%-pass) tasks to retain as anti-forgetting anchors (e.g. 0.20).",
+    )
+    parser.add_argument(
+        "--keep-saturated-with-overflow",
+        action="store_true",
+        help="Retain saturated (100%%-pass) tasks that still exhibit observation overflow so RL overflow penalty can clean them up.",
+    )
+    parser.add_argument(
         "--output-dir",
         type=Path,
         default=Path("outputs/stage2_rl_probe"),
@@ -389,6 +400,8 @@ def main(argv: Sequence[str] | None = None) -> None:
         drop_pass_rate_at_or_above=args.drop_pass_rate_at_or_above,
         min_pass_rate=args.min_pass_rate,
         exclude_task_ids=_parse_csv(args.exclude_task_ids),
+        keep_saturated_fraction=args.keep_saturated_fraction,
+        keep_saturated_with_overflow=args.keep_saturated_with_overflow,
     )
     selected_ids: list[str] = filtered["selected_task_ids"]
     rl_rows = (
@@ -415,6 +428,8 @@ def main(argv: Sequence[str] | None = None) -> None:
         "num_selected_tasks": filtered["num_selected_tasks"],
         "num_mixed_variance_tasks": filtered["num_mixed_variance_tasks"],
         "num_zero_pass_tasks": filtered["num_zero_pass_tasks"],
+        "num_saturated_overflow_kept": filtered["num_saturated_overflow_kept"],
+        "num_saturated_anchor_kept": filtered["num_saturated_anchor_kept"],
         "num_dropped_saturated": filtered["num_dropped_saturated"],
         "num_dropped_below_min": filtered["num_dropped_below_min"],
         "num_dropped_excluded": filtered["num_dropped_excluded"],

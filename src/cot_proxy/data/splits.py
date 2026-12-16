@@ -253,18 +253,26 @@ def filter_rl_tasks_by_probe(
     drop_pass_rate_at_or_above: float = 1.0,
     min_pass_rate: float = 0.0,
     exclude_task_ids: Sequence[str] = (),
+    keep_saturated_fraction: float = 0.0,
+    keep_saturated_with_overflow: bool = False,
+    seed: int = 42,
 ) -> dict[str, Any]:
-    """Filter Stage 2 RL candidate tasks from k-rollout SFT probe results.
+    """Filter RL candidate tasks from k-rollout probe results.
 
     By default drops saturated tasks with 100% pass rate (pass_rate >= 1.0)
-    while retaining both mixed-variance (0 < pass_rate < 1.0) and zero-pass
-    (pass_rate == 0.0) tasks so larger-group RL (e.g. n=32 with dynamic group
-    filtering) can unlock hard tasks without wasting rollouts on saturated ones.
+    while retaining mixed-variance (0 < pass_rate < 1.0) and zero-pass
+    (pass_rate == 0.0) tasks. Optionally retains a scenario-spread fraction of
+    saturated easy tasks (``keep_saturated_fraction``) as anti-forgetting
+    anchors and/or retains saturated tasks that still suffer observation
+    overflow (``keep_saturated_with_overflow``) so overflow penalties can clean
+    up their trajectories.
     """
     if not (0.0 <= min_pass_rate <= drop_pass_rate_at_or_above <= 1.0):
         raise ValueError(
             "Pass rate bounds must satisfy 0 <= min_pass_rate <= drop_pass_rate_at_or_above <= 1"
         )
+    if not (0.0 <= keep_saturated_fraction <= 1.0):
+        raise ValueError("keep_saturated_fraction must lie in [0.0, 1.0]")
     excluded = {str(tid).strip() for tid in exclude_task_ids if str(tid).strip()}
     grouped: dict[str, list[Mapping[str, Any]]] = defaultdict(list)
     for row in rollout_results:
@@ -284,12 +292,21 @@ def filter_rl_tasks_by_probe(
             if n
             else 0.0
         )
+        overflow_rate = (
+            sum(1 for r in rows if int(r.get("observation_truncated_turns", 0)) > 0) / n
+            if n
+            else 0.0
+        )
         if task_id in excluded:
             bucket = "excluded"
             selected = False
         elif rate >= drop_pass_rate_at_or_above:
-            bucket = "saturated"
-            selected = False
+            if keep_saturated_with_overflow and overflow_rate > 0.0:
+                bucket = "saturated_overflow"
+                selected = True
+            else:
+                bucket = "saturated"
+                selected = False
         elif rate < min_pass_rate:
             bucket = "below_min"
             selected = False
@@ -309,10 +326,38 @@ def filter_rl_tasks_by_probe(
                 "avg_num_turns": round(avg_turns, 2),
                 "completed_rate": round(completed_rate, 4),
                 "summary_leakage_rate": round(leakage_rate, 4),
+                "overflow_rate": round(overflow_rate, 4),
                 "bucket": bucket,
                 "selected_for_rl": selected,
             }
         )
+
+    if keep_saturated_fraction > 0.0:
+        saturated_rows = [r for r in per_task if r["bucket"] == "saturated"]
+        if saturated_rows:
+            import math
+            import random
+
+            target_anchors = max(1, math.ceil(len(saturated_rows) * keep_saturated_fraction))
+            rng = random.Random(seed)
+            by_scen: dict[str, list[dict[str, Any]]] = defaultdict(list)
+            for row in saturated_rows:
+                scen = row["task_id"].rsplit("_", 1)[0]
+                by_scen[scen].append(row)
+            scen_keys = sorted(by_scen)
+            rng.shuffle(scen_keys)
+            chosen: list[dict[str, Any]] = []
+            while len(chosen) < target_anchors:
+                progressed = False
+                for sk in scen_keys:
+                    if by_scen[sk] and len(chosen) < target_anchors:
+                        chosen.append(by_scen[sk].pop(0))
+                        progressed = True
+                if not progressed:
+                    break
+            for row in chosen:
+                row["bucket"] = "saturated_anchor"
+                row["selected_for_rl"] = True
 
     selected_rows = sorted(
         (r for r in per_task if r["selected_for_rl"]),
@@ -321,12 +366,20 @@ def filter_rl_tasks_by_probe(
     return {
         "drop_pass_rate_at_or_above": drop_pass_rate_at_or_above,
         "min_pass_rate": min_pass_rate,
+        "keep_saturated_fraction": keep_saturated_fraction,
+        "keep_saturated_with_overflow": keep_saturated_with_overflow,
         "num_evaluated_tasks": len(per_task),
         "num_selected_tasks": len(selected_rows),
         "num_mixed_variance_tasks": sum(
             1 for r in per_task if r["bucket"] == "mixed_variance"
         ),
         "num_zero_pass_tasks": sum(1 for r in per_task if r["bucket"] == "zero_pass"),
+        "num_saturated_overflow_kept": sum(
+            1 for r in per_task if r["bucket"] == "saturated_overflow"
+        ),
+        "num_saturated_anchor_kept": sum(
+            1 for r in per_task if r["bucket"] == "saturated_anchor"
+        ),
         "num_dropped_saturated": sum(1 for r in per_task if r["bucket"] == "saturated"),
         "num_dropped_below_min": sum(1 for r in per_task if r["bucket"] == "below_min"),
         "num_dropped_excluded": sum(1 for r in per_task if r["bucket"] == "excluded"),
