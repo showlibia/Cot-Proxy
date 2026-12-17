@@ -661,4 +661,40 @@ async def test_eval_checkpoint_cli_table9_overrides_forwarded(
     await mod._evaluate(args_disabled)
     assert captured["transcript_budget"] is None
     assert captured["include_fewshot"] is True
+    assert captured["prompt_style"] == "default"
+    assert captured["truncation_feedback"] == "default"
+
+
+def test_overflow_guard_prompt_and_actionable_truncation() -> None:
+    from cot_proxy.env.prompts import (
+        OBSERVATION_TRUNCATION_ACTIONABLE_MESSAGE,
+        build_initial_messages,
+        resolve_truncation_marker,
+        truncate_observation_by_tokens,
+    )
+
+    default_msgs = build_initial_messages("Find top song.", include_fewshot=True)
+    guarded_msgs = build_initial_messages(
+        "Find top song.", include_fewshot=True, prompt_style="overflow_guard"
+    )
+    assert [m["role"] for m in guarded_msgs] == [m["role"] for m in default_msgs]
+    assert guarded_msgs[-1] == default_msgs[-1]
+    key_idx = next(
+        i
+        for i, m in enumerate(default_msgs)
+        if m["content"].startswith("**Key instructions**:")
+    )
+    assert "(9) Execution output is limited to 3,000 tokens" not in default_msgs[key_idx]["content"]
+    assert "(9) Execution output is limited to 3,000 tokens" in guarded_msgs[key_idx]["content"]
+
+    marker = resolve_truncation_marker("actionable")
+    assert marker == OBSERVATION_TRUNCATION_ACTIONABLE_MESSAGE
+    tok = _CharTokenizer()
+    clipped, was_clipped = truncate_observation_by_tokens(
+        "x" * 1000, tok, 350, use_loop_format=True, marker=marker
+    )
+    assert was_clipped is True
+    assert "[OUTPUT TRUNCATED at 3000 tokens]" in clipped
+    assert len(tok.encode(f"Output:\n```\n{clipped}\n```")) <= 350
+
 

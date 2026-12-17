@@ -3,7 +3,7 @@
 import json
 import re
 from collections.abc import Mapping, Sequence
-from typing import Any
+from typing import Any, Literal
 
 from .action_parser import format_clean_code_block
 
@@ -44,9 +44,41 @@ LOOP_SYSTEM_PROMPT = (
     "You are a helpful assistant with tool calling capabilities."
 )
 
+PromptStyle = Literal["default", "overflow_guard"]
+TruncationFeedback = Literal["default", "actionable"]
+
 OBSERVATION_TRUNCATION_MESSAGE = (
     "\n...\nExecution output is too long and is not fully shown."
 )
+
+OBSERVATION_TRUNCATION_ACTIONABLE_MESSAGE = (
+    "\n...\n[OUTPUT TRUNCATED at 3000 tokens]\n"
+    "The visible records are incomplete. Inspect the saved Python variable using "
+    "counts, selected fields, filtering, or small slices (e.g. len(x), x[:5]). "
+    "Do not repeat the same full print or replay state-changing operations."
+)
+
+LOOP_OVERFLOW_GUARD_APPENDIX = """
+
+(9) Execution output is limited to 3,000 tokens per turn; longer outputs are truncated and hide remaining records. Always save API results in Python variables before inspecting them (variables persist across turns). Never print entire collections, large nested objects, or multiple large API docs in one turn. Filter and aggregate in Python first, and print only counts, keys, relevant fields, or small slices—for example:
+```python
+print(len(playlists), list(playlists[0].keys()) if playlists else [])
+matches = [p for p in playlists if p.get("is_public")]
+print(len(matches), [(p["playlist_id"], p["title"]) for p in matches[:5]])
+```
+If an output is ever truncated, do not repeat the same print; re-inspect the already-saved variable with tighter filtering or small slices."""
+
+
+def resolve_truncation_marker(truncation_feedback: TruncationFeedback = "default") -> str:
+    """Return the truncation marker string for the selected feedback mode."""
+    if truncation_feedback == "default":
+        return OBSERVATION_TRUNCATION_MESSAGE
+    if truncation_feedback == "actionable":
+        return OBSERVATION_TRUNCATION_ACTIONABLE_MESSAGE
+    raise ValueError(
+        f"Unsupported truncation_feedback {truncation_feedback!r}; "
+        "expected 'default' or 'actionable'."
+    )
 
 DEFAULT_SUPERVISOR: dict[str, str] = {
     "first_name": "Alex",
@@ -685,8 +717,14 @@ def build_initial_messages(
     supervisor: Mapping[str, Any] | None = None,
     date: str | None = None,
     app_descriptions: str | Mapping[str, Any] | Sequence[Mapping[str, Any]] | None = None,
+    prompt_style: PromptStyle = "default",
 ) -> list[dict[str, str]]:
     """Build the initial AppWorld ReAct conversation (LOOP 1-shot by default)."""
+    if prompt_style not in ("default", "overflow_guard"):
+        raise ValueError(
+            f"Unsupported prompt_style {prompt_style!r}; "
+            "expected 'default' or 'overflow_guard'."
+        )
     if not include_fewshot:
         return [
             {"role": "system", "content": APPWORLD_SYSTEM_PROMPT},
@@ -709,5 +747,11 @@ def build_initial_messages(
         for placeholder, value in replacements.items():
             if placeholder in rendered:
                 rendered = rendered.replace(placeholder, value)
+        if (
+            prompt_style == "overflow_guard"
+            and role == "user"
+            and rendered.startswith("**Key instructions**:")
+        ):
+            rendered = rendered + LOOP_OVERFLOW_GUARD_APPENDIX
         messages.append({"role": role, "content": rendered})
     return messages

@@ -20,9 +20,11 @@ import httpx
 from ..env.action_parser import detect_summary_leakage, extract_python_action
 from ..env.appworld_env import AppWorldEvalResult, BaseAppWorldEnv, create_appworld_env
 from ..env.prompts import (
-    OBSERVATION_TRUNCATION_MESSAGE,
+    PromptStyle,
+    TruncationFeedback,
     build_initial_messages,
     format_appworld_observation,
+    resolve_truncation_marker,
     truncate_observation_by_tokens,
 )
 from ..schemas import append_jsonl
@@ -185,6 +187,8 @@ class AppWorldAgentLoop(AgentLoopBase):
         enable_thinking: bool | None = None,
         prefill_think_start: bool = True,
         include_fewshot: bool = True,
+        prompt_style: PromptStyle = "default",
+        truncation_feedback: TruncationFeedback = "default",
         use_mock: bool = False,
         env_factory: EnvFactory | None = None,
         rollout_log_path: str | Path | None = None,
@@ -218,6 +222,9 @@ class AppWorldAgentLoop(AgentLoopBase):
             raise ValueError("obs_overflow_step_penalty must lie in [0.0, 1.0]")
         if not (0.0 <= obs_overflow_max_penalty < 1.0):
             raise ValueError("obs_overflow_max_penalty must lie in [0.0, 1.0)")
+        if prompt_style not in ("default", "overflow_guard"):
+            raise ValueError("prompt_style must be 'default' or 'overflow_guard'")
+        truncation_marker = resolve_truncation_marker(truncation_feedback)
         if tokenizer is None or server_manager is None:
             raise ValueError("AppWorld rollouts require a tokenizer and server manager")
         self.apply_chat_template_kwargs: dict[str, Any] = {}
@@ -253,6 +260,9 @@ class AppWorldAgentLoop(AgentLoopBase):
             _THINK_PREFILL if self.enable_thinking and prefill_think_start else ""
         )
         self.include_fewshot = include_fewshot
+        self.prompt_style: PromptStyle = prompt_style
+        self.truncation_feedback: TruncationFeedback = truncation_feedback
+        self.truncation_marker = truncation_marker
         urls = (
             remote_environment_urls
             or os.getenv("APPWORLD_ENV_URLS")
@@ -335,7 +345,7 @@ class AppWorldAgentLoop(AgentLoopBase):
             self.tokenizer,
             self.max_observation_tokens,
             use_loop_format=self.include_fewshot,
-            marker=OBSERVATION_TRUNCATION_MESSAGE,
+            marker=self.truncation_marker,
         )
         body = format_appworld_observation(
             truncated_obs, use_loop_format=self.include_fewshot
@@ -445,6 +455,7 @@ class AppWorldAgentLoop(AgentLoopBase):
                         supervisor=metadata.get("supervisor"),
                         date=metadata.get("date"),
                         app_descriptions=metadata.get("app_descriptions"),
+                        prompt_style=self.prompt_style,
                     )
             except Exception as exc:
                 error = exc

@@ -12,6 +12,7 @@ from urllib.parse import urlsplit
 import httpx
 
 from ..env.appworld_env import load_task_ids
+from ..env.prompts import PromptStyle, TruncationFeedback
 from ..rl.appworld_agent_loop import AppWorldAgentLoop, EnvFactory, TokenGeneration
 from ..schemas import EvalSummary, EvalTaskResult, write_jsonl
 
@@ -267,6 +268,8 @@ async def evaluate_appworld(
     enable_thinking: bool = True,
     prefill_think_start: bool = True,
     include_fewshot: bool = True,
+    prompt_style: PromptStyle = "default",
+    truncation_feedback: TruncationFeedback = "default",
     experiment_root: str | Path = "outputs/appworld/eval",
     use_mock: bool = False,
     env_factory: EnvFactory | None = None,
@@ -321,6 +324,8 @@ async def evaluate_appworld(
             enable_thinking=enable_thinking,
             prefill_think_start=prefill_think_start,
             include_fewshot=include_fewshot,
+            prompt_style=prompt_style,
+            truncation_feedback=truncation_feedback,
             experiment_prefix="eval_rollout",
             experiment_root=experiment_root,
             use_mock=use_mock,

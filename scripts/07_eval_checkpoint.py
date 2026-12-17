@@ -106,6 +106,8 @@ async def _evaluate(args):
         "save_rollouts": not args.no_save_rollouts,
         "concurrency": concurrency,
         "include_fewshot": not args.no_fewshot,
+        "prompt_style": args.prompt_style,
+        "truncation_feedback": args.truncation_feedback,
     }
     sampling_overrides = {}
     if args.temperature is not None:
@@ -324,6 +326,18 @@ def build_parser() -> argparse.ArgumentParser:
         "--no-fewshot",
         action="store_true",
         help="Disable the LOOP 1-shot demonstration and use the minimal 0-shot prompt.",
+    )
+    parser.add_argument(
+        "--prompt-style",
+        choices=("default", "overflow_guard"),
+        default="default",
+        help="LOOP prompt variant (default: verbatim LOOP 1-shot; overflow_guard adds concise 3k-token output rules).",
+    )
+    parser.add_argument(
+        "--truncation-feedback",
+        choices=("default", "actionable"),
+        default="default",
+        help="Observation truncation marker style (default or actionable recovery guidance).",
     )
     parser.add_argument(
         "--output-dir", type=Path, default=Path("outputs/appworld/eval")
